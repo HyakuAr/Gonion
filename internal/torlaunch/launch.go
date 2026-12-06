@@ -22,6 +22,7 @@ type Options struct {
 	DataDir  string        // persistent, private; keeps guards and cached directory info
 	Timeout  time.Duration // for the whole start-up, including bootstrap
 	Progress func(pct int, summary string)
+	Bridges  *Bridges // nil: connect to the Tor network directly
 }
 
 // Instance is a Tor process owned by gonion. It exits when Close is
@@ -78,15 +79,21 @@ func Start(ctx context.Context, opt Options) (*Instance, error) {
 	portFile := filepath.Join(dir, "gonion-control-port")
 	cookieFile := filepath.Join(dir, "gonion-control-cookie")
 	torrc := filepath.Join(dir, "gonion-torrc")
+	defaults := filepath.Join(dir, "gonion-torrc-defaults")
 	_ = os.Remove(portFile)
-	// An empty torrc of our own, used as both defaults and config file, so
-	// a system-wide torrc can never change how this instance behaves.
-	if err := fsutil.WriteFileAtomic(torrc, []byte("# managed by gonion: settings are passed on the command line\n")); err != nil {
+	// Our own defaults and config files, so a system-wide torrc can never
+	// change how this instance behaves. Both are rewritten on every start,
+	// so bridges used last time do not linger.
+	if err := fsutil.WriteFileAtomic(defaults, []byte("# managed by gonion\n")); err != nil {
+		return nil, err
+	}
+	conf := "# managed by gonion: other settings are passed on the command line\n" + opt.Bridges.torrc()
+	if err := fsutil.WriteFileAtomic(torrc, []byte(conf)); err != nil {
 		return nil, err
 	}
 
 	args := []string{
-		"--defaults-torrc", torrc, "-f", torrc,
+		"--defaults-torrc", defaults, "-f", torrc,
 		"--DataDirectory", dir,
 		"--SocksPort", "127.0.0.1:auto IsolateSOCKSAuth",
 		"--ControlPort", "127.0.0.1:auto",

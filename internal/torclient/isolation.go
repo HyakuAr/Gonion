@@ -28,6 +28,7 @@ func (c *Config) exitIP(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	req.Header.Set("Accept-Encoding", "identity") // the JSON is read as is
 	resp, err := cl.HTTP.Do(req)
 	if err != nil {
 		return "", err

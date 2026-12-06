@@ -38,7 +38,9 @@ type Job struct {
 
 // Run fetches every pending unit with a pool of workers. Each worker
 // keeps one circuit and only switches to a new identity after a failure,
-// so fast circuits naturally take more units than slow ones.
+// so fast circuits naturally take more units than slow ones. Units are
+// handed out in the order of job.Pending; workers start after a random
+// delay of up to opt.StartJitter and pause between units when asked to.
 func Run(ctx context.Context, opt Options, job *Job) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -56,7 +58,17 @@ func Run(ctx context.Context, opt Options, job *Job) error {
 			defer wg.Done()
 			w := &worker{opt: &opt, job: job, buf: make([]byte, bufSize)}
 			defer w.closeClient()
+			if sleepCtx(ctx, randDuration(0, opt.StartJitter)) != nil {
+				return
+			}
+			first := true
 			for idx := range queue {
+				if !first && opt.PauseMax > 0 {
+					if sleepCtx(ctx, randDuration(opt.PauseMin, opt.PauseMax)) != nil {
+						return
+					}
+				}
+				first = false
 				c := job.Chunks[idx]
 				err := w.unit(ctx, c)
 				if err == nil {
@@ -189,6 +201,9 @@ func (w *worker) attempt(ctx context.Context, c plan.Chunk, done int64) (int64, 
 // the same remote file we probed.
 func (j *Job) check(resp *http.Response, start, end int64) error {
 	want := end - start + 1
+	if compressed(resp) {
+		return permanent(errors.New("server sent a compressed byte range, which is not a piece of the file itself"))
+	}
 	if j.ETag != "" {
 		if et := resp.Header.Get("ETag"); et != "" && et != j.ETag {
 			return permanent(errors.New("remote file changed (ETag differs); delete the .gonion-part file to start over"))

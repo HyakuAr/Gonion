@@ -77,6 +77,9 @@ func fetchWhole(ctx context.Context, cl *torclient.Client, url string) (*http.Re
 }
 
 func streamOnce(resp *http.Response, f *os.File, maxSize int64, stall time.Duration, meter *progress.Meter) (int64, error) {
+	if compressed(resp) {
+		return 0, permanent(errCompressed)
+	}
 	if resp.ContentLength > maxSize {
 		return 0, permanent(fmt.Errorf("remote file is %d bytes, above the --max-size limit", resp.ContentLength))
 	}

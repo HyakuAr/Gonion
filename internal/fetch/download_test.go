@@ -3,6 +3,7 @@ package fetch
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -231,7 +232,7 @@ func hostile(kind string) func([]byte) http.Handler {
 	return func(data []byte) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			rg := req.Header.Get("Range")
-			if rg == "bytes=0-0" {
+			if rg == "bytes=0-" { // the probe
 				http.ServeContent(w, req, "", time.Time{}, bytes.NewReader(data))
 				return
 			}
@@ -367,5 +368,64 @@ func TestNoResumeLeavesNothing(t *testing.T) {
 	entries, _ := os.ReadDir(filepath.Dir(s.Output))
 	if len(entries) != 0 {
 		t.Fatalf("--no-resume left files: %v", entries)
+	}
+}
+
+// A server that gzips the file for clients accepting gzip must still give
+// the exact original bytes: gonion re-asks for the file uncompressed.
+func TestCompressingServerFallsBackToIdentity(t *testing.T) {
+	var gzipped atomic.Int32
+	r := newRig(t, 300<<10, func(data []byte) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if strings.Contains(req.Header.Get("Accept-Encoding"), "gzip") {
+				gzipped.Add(1)
+				w.Header().Set("Content-Encoding", "gzip")
+				zw := gzip.NewWriter(w)
+				zw.Write(data)
+				zw.Close()
+				return
+			}
+			http.ServeContent(w, req, "data.bin", time.Time{}, bytes.NewReader(data))
+		})
+	})
+	s := r.settings(t)
+	if err := Download(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, s.Output, r.data)
+	if gzipped.Load() != 1 {
+		t.Fatalf("expected exactly one compressed answer (the first probe), got %d", gzipped.Load())
+	}
+}
+
+// Units must vary in size, and stealth pauses must actually happen.
+func TestVariedUnitsAndPauses(t *testing.T) {
+	var mu sync.Mutex
+	lens := map[int64]bool{}
+	r := newRig(t, 512<<10, func(data []byte) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			var s, e int64
+			if n, _ := fmt.Sscanf(req.Header.Get("Range"), "bytes=%d-%d", &s, &e); n == 2 {
+				mu.Lock()
+				lens[e-s+1] = true
+				mu.Unlock()
+			}
+			http.ServeContent(w, req, "data.bin", time.Time{}, bytes.NewReader(data))
+		})
+	})
+	s := r.settings(t)
+	s.Workers, s.Stealth = 2, true
+	s.PauseMin, s.PauseMax = 100*time.Millisecond, 100*time.Millisecond
+	start := time.Now()
+	if err := Download(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, s.Output, r.data)
+	if len(lens) < 3 {
+		t.Fatalf("unit sizes do not vary: %v", lens)
+	}
+	// At least len(units)-2 pauses spread over two workers.
+	if min := time.Duration(len(lens)-2) * 100 * time.Millisecond / 2; time.Since(start) < min {
+		t.Fatalf("finished in %s, pauses missing (want >= %s)", time.Since(start), min)
 	}
 }

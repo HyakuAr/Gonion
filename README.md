@@ -20,6 +20,91 @@ unit 1 ─┤   shared queue ────┼─► worker B (identity a71e…) �
 unit M ─┘
 ```
 
+Units are not a regular grid: each one's size is drawn at random between half
+and one and a half times the target size, they are fetched in random order,
+and each circuit starts at a random moment within the first few seconds. The
+plan is saved in the resume file, so a resumed download keeps its units.
+
+## Privacy: many circuits or stealth
+
+Parallel circuits are what make Gonion fast, and also what makes it stand
+out. Every circuit leaves Tor through a different exit relay, but they all
+fetch pieces of the same file at the same moment. The server cannot see who
+you are, but it can see that these exits belong together: one client is
+using many circuits at once, which Tor Browser never does. The randomised
+units, order and start times above hide the mechanical pattern; they cannot
+hide the grouping.
+
+`--stealth` trades speed for a quieter footprint:
+
+| | default | `--stealth` |
+|---|---|---|
+| circuits | 8 (up to 128) | 2 (up to 4) |
+| unit size | ~4 units per circuit, 1–256 MiB | ~2 units per circuit, 8 MiB–1 GiB |
+| circuit start | random, within 3 s | random, within 20 s |
+| between units | none | random 5–30 s pause |
+| order and sizes | randomised | randomised |
+| speed | several circuits' worth | one or two circuits' worth |
+
+`-n 1 --stealth` uses a single circuit and the fewest requests. It is the
+closest Gonion gets to one person downloading one file. Even then each
+request is a byte range, which a browser sends when resuming a download, not
+when starting one.
+
+## What the server sees
+
+Requests carry the headers Tor Browser sends when you open a link to a file:
+its User-Agent, `Accept`, `Accept-Language: en-US,en;q=0.5`,
+`Accept-Encoding`, `Upgrade-Insecure-Requests`, and for HTTPS and onion
+services `Sec-Fetch-*`, plus `Priority`.
+
+- **Plain `http://` (most onion services).** Gonion writes the request itself,
+  in Firefox's header order. net/http would sort the headers alphabetically.
+  With no TLS involved, these request lines are the whole fingerprint.
+- **`https://`.** HTTP/2 is used when the server offers it, as in Firefox.
+  The TLS handshake and HTTP/2 framing are Go's own, so a server that
+  fingerprints those (JA3/JA4, HTTP/2 settings, pseudo-header order) can tell
+  Gonion from Tor Browser. Matching them needs a third-party TLS library such
+  as uTLS, and Gonion uses none.
+- **Compression.** Like Firefox, Gonion accepts compressed responses. If a
+  server does compress the file, Gonion notices on the first request and
+  asks again for it uncompressed. Ranges of a compressed stream are not
+  ranges of the file.
+- **Size probe.** The size is learned from an open-ended `Range: bytes=0-`
+  request, the form browsers use for audio and video, and the transfer is
+  cut after a few KiB.
+
+## Censored networks: bridges
+
+Where Tor itself is blocked, the Tor that Gonion starts can connect through
+bridges and pluggable transports. It uses the transport program that Tor
+Browser and the Tor Expert Bundle ship next to tor (`lyrebird`, which speaks
+obfs4, snowflake, meek and webtunnel).
+
+```
+gonion download --builtin-bridges snowflake https://example.com/file.iso
+gonion download --builtin-bridges obfs4 http://<address>.onion/file.zip
+gonion download --bridge 'obfs4 192.0.2.1:443 <FINGERPRINT> cert=... iat-mode=0' <URL>
+gonion download --bridges-file my-bridges.txt <URL>
+```
+
+- `--builtin-bridges` reads the bridges built into Tor Browser from its
+  `pt_config.json` (sets such as `obfs4`, `snowflake`, `meek`). Unlisted
+  bridges from https://bridges.torproject.org (or the Tor Project's
+  Telegram bot and email address) are harder to block; pass them with
+  `--bridge` or `--bridges-file`.
+- The transport program is found in `pluggable_transports/` or
+  `PluggableTransports/` next to tor, then on `PATH` (`lyrebird`,
+  `obfs4proxy`, `snowflake-client`). `--pt-path` names one explicitly.
+- With bridges Gonion always starts its own Tor, because a Tor that is
+  already running would ignore them. When several Tor installs are found it
+  takes the newest one whose folder has the transport programs. Bridge lines
+  are checked (IP:port address, fingerprint, `key=value` arguments,
+  printable ASCII only) and written into Gonion's own private torrc. They
+  are not put on the command line, where other local users could see them.
+- Connecting through a transport can be slow (snowflake especially), so the
+  start-up limit is raised to 10 minutes.
+
 ## Requirements
 
 - Go 1.27+ to build
@@ -112,7 +197,8 @@ gonion download [flags] --input-list urls.txt --output-dir downloads
 | `--output-dir` | directory for downloads | current dir |
 | `--input-list` | one URL per line, `#` comments | |
 | `-n, --circuits` | parallel circuits (1–128) | 8 |
-| `--chunk-size-mb` | unit size | auto (~4 units per circuit, 1–256 MiB) |
+| `--stealth` | few circuits, large units, random pauses (see above) | off |
+| `--chunk-size-mb` | average unit size (each varies ±50%) | auto (~4 units per circuit, 1–256 MiB) |
 | `-r, --retries` | attempts per unit | 5 |
 | `-t, --timeout` | connect + response-header timeout, seconds | 120 |
 | `--stall-timeout` | abort a transfer idle this long, seconds | 60 |
@@ -130,6 +216,10 @@ gonion download [flags] --input-list urls.txt --output-dir downloads
 | `--allow-insecure-http` | allow plain `http://` to normal websites | off (allowed anyway with `--sha256`) |
 | `--skip-tor-check` | don't check the SOCKS port is Tor (e.g. Arti) | off |
 | `--verify-isolation` | confirm Tor + isolation via check.torproject.org | off |
+| `--bridge` | bridge line (repeatable) | |
+| `--bridges-file` | file of bridge lines, `#` comments | |
+| `--builtin-bridges` | Tor Browser's built-in set: `obfs4`, `snowflake`, `meek` | |
+| `--pt-path` | transport program for the bridges | `lyrebird` next to tor |
 | `--no-resume` | no resume file; delete partial data on failure | off |
 | `--force` | replace an existing output file | off |
 | `--config` | defaults file | `~/.gonion.conf` if present |
@@ -151,9 +241,16 @@ chunk-size-mb = 32
 max-size-gb = 200
 user-agent = "Mozilla/5.0 (Windows NT 10.0; rv:140.0) Gecko/20100101 Firefox/140.0"
 onion-only = true
+stealth = false
 tor-path = "C:\path\to\tor.exe"
 no-tor-autostart = false
+bridges-file = "C:\path\to\bridges.txt"
+builtin-bridges = snowflake
+pt-path = "C:\path\to\lyrebird.exe"
 ```
+
+With `stealth = true`, a `circuits` value from the file is ignored and
+stealth's 2 circuits are used; `-n` on the command line still applies.
 
 Gonion writes two keys itself: `tor-last-used`, the Tor it started last
 time, and `tor-found`, the result of `gonion --find-tor`. They are hints for
@@ -184,8 +281,12 @@ file. On Unix a config file that other users can write is refused.
 - Identities come from `crypto/rand` (128 bits each for user and password).
 - Redirects are refused by default. With `--follow-redirects`, only same-host
   redirects are followed and https never downgrades to http.
-- HTTP/1.1 only, no transparent decompression, 64 KiB response-header cap,
-  timeouts on connect, SOCKS handshake, TLS, headers and idle transfers.
+- No transparent decompression, and a response with a content coding is
+  never written to the file. 64 KiB response-header cap. Timeouts on
+  connect, SOCKS handshake, TLS, headers and idle transfers.
+- The plain-HTTP request writer sends GET only, refuses control characters
+  in every header name and value (no header injection), and reuses a
+  connection only after a response body was read exactly to its end.
 
 **Untrusted server responses**
 - `Content-Range` is parsed strictly (fuzz-tested). It must match the exact
@@ -218,8 +319,10 @@ file. On Unix a config file that other users can write is refused.
 
 ## Limitations
 
-- The User-Agent matches Tor Browser, but Go's TLS fingerprint and header
-  order do not. A server can tell this is not Tor Browser.
+- Over HTTPS, Go's TLS and HTTP/2 fingerprints differ from Tor Browser's,
+  so a server that checks them can tell (see "What the server sees").
+- Many parallel circuits fetching one file are linkable to each other by the
+  server; `--stealth` reduces this but does not remove it.
 - Anyone holding a resume file can check whether it matches a URL they guess.
   Use `--no-resume` if that matters.
 - Servers without range support get a single circuit and no resume.

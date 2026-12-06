@@ -23,7 +23,7 @@ var wellKnownSocks = []string{"127.0.0.1:9050", "127.0.0.1:9150"}
 //     the newest trustworthy Tor binary installed.
 //
 // Each port is used only after the local is-it-Tor check passes.
-func resolveTor(ctx context.Context, o *options, infof func(string, ...any), progress io.Writer, stderr io.Writer) (string, *torlaunch.Instance, error) {
+func resolveTor(ctx context.Context, o *options, bridges torlaunch.BridgeOptions, infof func(string, ...any), progress io.Writer, stderr io.Writer) (string, *torlaunch.Instance, error) {
 	info := func(format string, a ...any) {
 		if infof != nil {
 			infof(format, a...)
@@ -42,7 +42,9 @@ func resolveTor(ctx context.Context, o *options, infof func(string, ...any), pro
 		}
 		return o.socks, nil, nil
 	}
-	if o.torPath == "" {
+	// A running Tor would ignore our bridges, so with bridges gonion always
+	// starts its own.
+	if o.torPath == "" && !bridges.Enabled() {
 		for _, addr := range wellKnownSocks {
 			if torclient.CheckIsTor(ctx, addr) == nil {
 				info("using the Tor already running on %s", addr)
@@ -80,16 +82,53 @@ func resolveTor(ctx context.Context, o *options, infof func(string, ...any), pro
 		return "", nil, errors.New("no running Tor and no Tor installed. " + installHint())
 	}
 	best := found[0]
-	for _, other := range found[1:] {
-		detail("also found Tor %s at %s (not newer, not used)", other.Version, other.Path)
+	var bridgeSetup *torlaunch.Bridges
+	if bridges.Enabled() {
+		if bridges.Builtin != "" {
+			// The list may come from any install; see BuiltinBridges.
+			set, err := torlaunch.BuiltinBridges(found, bridges.Builtin)
+			if err != nil {
+				return "", nil, err
+			}
+			bridges.Lines = append(bridges.Lines, set...)
+			bridges.Builtin = ""
+		}
+		// Bridges need transport programs, which come with Tor Browser and
+		// the Expert Bundle but not with every tor: take the newest Tor
+		// that has what the bridges need.
+		var firstErr error
+		for i, c := range found {
+			b, err := torlaunch.PrepareBridges(c, bridges)
+			if err == nil {
+				if i > 0 {
+					info("using Tor %s at %s: newer installs lack what the bridges need (%v)", c.Version, c.Path, firstErr)
+				}
+				best, bridgeSetup = c, b
+				break
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			detail("not using %s for bridges: %v", c.Path, err)
+		}
+		if bridgeSetup == nil {
+			return "", nil, firstErr
+		}
+		info("connecting through %d bridge(s)", len(bridgeSetup.Lines))
 	}
-	if n := len(found) - 1 + len(rejected); n > 0 && !o.verbose {
+	for _, other := range found {
+		if other.Path != best.Path {
+			detail("also found Tor %s at %s (not used)", other.Version, other.Path)
+		}
+	}
+	newest := best.Path == found[0].Path
+	if n := len(found) - 1 + len(rejected); n > 0 && !o.verbose && newest {
 		info("picked the newest of %d Tor installs found (-v lists them)", n+1)
 	}
 	if o.torPath == "" && o.configFile != "" && !samePath(best.Path, o.torLastUsed) {
 		if err := config.SetKey(o.configFile, "tor-last-used", best.Path); err != nil {
 			info("could not record the Tor location in %s: %v", o.configFile, err)
-		} else if o.torLastUsed != "" {
+		} else if o.torLastUsed != "" && newest {
 			info("switching from %s to %s, the newest Tor found", o.torLastUsed, best.Path)
 		}
 	}
@@ -99,8 +138,12 @@ func resolveTor(ctx context.Context, o *options, infof func(string, ...any), pro
 		return "", nil, err
 	}
 	info("starting Tor %s from %s", best.Version, best.Path)
+	timeout := 5 * time.Minute
+	if bridgeSetup != nil {
+		timeout = 10 * time.Minute // transports such as snowflake are slow to connect
+	}
 	inst, err := torlaunch.Start(ctx, torlaunch.Options{
-		Tor: best, DataDir: dataDir, Timeout: 5 * time.Minute,
+		Tor: best, DataDir: dataDir, Timeout: timeout, Bridges: bridgeSetup,
 		Progress: func(pct int, summary string) {
 			switch {
 			case progress != nil:

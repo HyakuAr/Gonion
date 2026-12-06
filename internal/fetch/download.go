@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"os"
 	"time"
 
@@ -29,7 +30,8 @@ type Settings struct {
 	Output    string // final path; data lands in Output+PartSuffix until verified
 	Force     bool   // allow replacing an existing Output
 	NoResume  bool   // never write a resume file; delete partial data on failure
-	ChunkSize int64  // 0 = automatic
+	ChunkSize int64  // about this many bytes per unit; 0 = automatic
+	Stealth   bool   // few, large units (see plan.StealthSize)
 	MaxSize   int64  // hard cap on the download size, in bytes
 	SHA256    string // expected whole-file hash (lowercase hex), optional
 	Progress  io.Writer
@@ -63,6 +65,12 @@ func Download(ctx context.Context, s *Settings) error {
 		return err
 	}
 	defer t.Close()
+	s.logf("server answered over %s", t.Proto)
+	if t.Identity && !s.Client.IdentityEncoding {
+		c := *s.Client
+		c.IdentityEncoding = true
+		s.Client = &c
+	}
 
 	if t.Size > s.MaxSize {
 		return permanent(fmt.Errorf("remote file is %s, above the --max-size limit of %s",
@@ -164,10 +172,17 @@ func (s *Settings) ranged(ctx context.Context, t *Target, part, manPath string) 
 		}
 	} else {
 		size := s.ChunkSize
-		if size <= 0 {
+		switch {
+		case size > 0:
+		case s.Stealth:
+			size = plan.StealthSize(t.Size, s.Workers)
+		default:
 			size = plan.AutoSize(t.Size, s.Workers)
 		}
-		chunks, err := plan.BySize(t.Size, size)
+		// Unit sizes vary at random so the ranges are not a recognisable
+		// grid. The plan is stored in the resume file, so a resumed
+		// download keeps the same units.
+		chunks, err := plan.Varied(t.Size, size, rand.Int64N)
 		if err != nil {
 			return permanent(err)
 		}
@@ -198,6 +213,8 @@ func (s *Settings) ranged(ctx context.Context, t *Target, part, manPath string) 
 			pending = append(pending, i)
 		}
 	}
+	// Fetch units in random order rather than front to back.
+	rand.Shuffle(len(pending), func(i, j int) { pending[i], pending[j] = pending[j], pending[i] })
 	s.info("downloading %d unit(s) over up to %d circuit(s)", len(pending), min(s.Workers, max(len(pending), 1)))
 
 	meter := progress.New(s.Progress, t.Size, m.DoneBytes())

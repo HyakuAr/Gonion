@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
+	"strings"
 	"time"
 
 	"gonion/internal/httprange"
@@ -19,6 +21,23 @@ type Options struct {
 	Retries int           // attempts per request or unit, at least 1
 	Stall   time.Duration // abort a transfer when no byte arrives for this long
 	Logf    func(format string, args ...any)
+
+	// StartJitter makes each circuit wait a random time up to this long
+	// before its first request, so the circuits do not all appear at once.
+	StartJitter time.Duration
+	// PauseMin and PauseMax make a circuit wait a random time in this
+	// range between two units (stealth mode). Zero means no pause.
+	PauseMin, PauseMax time.Duration
+}
+
+// randDuration returns a random duration in [lo, hi]. math/rand/v2's
+// global source is seeded by the runtime and cannot be predicted by a
+// server, which is all these timing choices need.
+func randDuration(lo, hi time.Duration) time.Duration {
+	if hi <= lo {
+		return max(lo, 0)
+	}
+	return lo + time.Duration(rand.Int64N(int64(hi-lo)+1))
 }
 
 func (o *Options) logf(format string, args ...any) {
@@ -34,6 +53,10 @@ type Target struct {
 	Ranges      bool
 	ETag        string // strong ETag, "" if none
 	ContentType string
+	Proto       string // HTTP version the server answered with
+	// Identity is set when the server compressed the probe response, so
+	// every request for this file must ask for no compression.
+	Identity bool
 
 	// Live holds a full 200 response when the server ignored our range
 	// probe; streaming it avoids requesting the file twice.
@@ -68,6 +91,17 @@ func strongETag(v string) string {
 	return v
 }
 
+// errCompressed means the server applied a content coding (gzip, br...).
+var errCompressed = errors.New("server compressed the response")
+
+// compressed reports whether resp carries a content coding. Byte ranges of
+// a compressed stream are not ranges of the file, so such a response is
+// never written to disk.
+func compressed(resp *http.Response) bool {
+	v := strings.TrimSpace(resp.Header.Get("Content-Encoding"))
+	return v != "" && !strings.EqualFold(v, "identity")
+}
+
 func drain(resp *http.Response) {
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
@@ -99,12 +133,19 @@ func probeOnce(ctx context.Context, cl *torclient.Client, url string) (*Target, 
 	if err != nil {
 		return nil, permanent(err)
 	}
-	req.Header.Set("Range", "bytes=0-0")
+	// An open-ended range is what browsers send for audio and video, so
+	// the probe looks ordinary. Only the headers are used: the body is
+	// dropped after a few KiB.
+	req.Header.Set("Range", "bytes=0-")
 	resp, err := cl.HTTP.Do(req)
 	if err != nil {
 		return nil, err
 	}
-	t := &Target{URL: resp.Request.URL.String(), Size: -1, ContentType: resp.Header.Get("Content-Type")}
+	t := &Target{URL: resp.Request.URL.String(), Size: -1, ContentType: resp.Header.Get("Content-Type"), Proto: resp.Proto}
+	if compressed(resp) && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) {
+		drain(resp)
+		return nil, errCompressed
+	}
 
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
@@ -113,7 +154,7 @@ func probeOnce(ctx context.Context, cl *torclient.Client, url string) (*Target, 
 		if err != nil {
 			return nil, fmt.Errorf("range probe: %w", err)
 		}
-		if cr.First != 0 || cr.Last != 0 || cr.Total < 1 {
+		if cr.First != 0 || cr.Total < 1 || cr.Last >= cr.Total {
 			return nil, permanent(errors.New("server answered the range probe with an unusable Content-Range"))
 		}
 		t.Size, t.Ranges, t.ETag = cr.Total, true, strongETag(resp.Header.Get("ETag"))
@@ -135,16 +176,33 @@ func probeOnce(ctx context.Context, cl *torclient.Client, url string) (*Target, 
 }
 
 // Probe discovers the remote file's size and range support, retrying
-// transient failures on fresh circuits.
+// transient failures on fresh circuits. Browsers accept compressed
+// responses, so the first probe does too; if the server does compress the
+// file, the probe is repeated asking for none.
 func Probe(ctx context.Context, opt Options, url string) (*Target, error) {
 	var last error
+	identity := opt.Client.IdentityEncoding
 	for attempt := 1; attempt <= opt.Retries; attempt++ {
-		cl, err := opt.Client.NewClient()
+		cfg := opt.Client
+		if identity && !cfg.IdentityEncoding {
+			c := *cfg
+			c.IdentityEncoding = true
+			cfg = &c
+		}
+		cl, err := cfg.NewClient()
 		if err != nil {
 			return nil, err
 		}
 		t, err := probeOnce(ctx, cl, url)
+		if errors.Is(err, errCompressed) && !identity {
+			cl.Close()
+			opt.logf("server compresses this file; asking for it uncompressed")
+			identity = true
+			attempt-- // not a failure
+			continue
+		}
 		if err == nil {
+			t.Identity = identity
 			if t.Live != nil {
 				t.liveClient = cl
 			} else {

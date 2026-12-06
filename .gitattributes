@@ -1,0 +1,3 @@
+# Go source always uses LF, whatever the local git settings.
+*.go text eol=lf
+go.mod text eol=lf

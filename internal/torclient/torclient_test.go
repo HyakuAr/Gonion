@@ -109,7 +109,7 @@ func TestClientThroughSocks(t *testing.T) {
 	if r := get(cfg, "/ok"); r.StatusCode != 200 {
 		t.Fatalf("status %d", r.StatusCode)
 	}
-	if gotUA != TorBrowserUA || gotAE != "identity" {
+	if gotUA != TorBrowserUA || gotAE != "gzip, deflate, br, zstd" {
 		t.Fatalf("headers UA=%q AE=%q", gotUA, gotAE)
 	}
 	if h := proxy.Hosts(); len(h) == 0 || h[0] != "abcdef.onion" {

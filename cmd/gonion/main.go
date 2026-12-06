@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"gonion/internal/fsutil"
 	"gonion/internal/onion"
 	"gonion/internal/torclient"
+	"gonion/internal/torlaunch"
 )
 
 const version = "0.1.0"
@@ -62,7 +64,10 @@ SAVING
 
 SPEED
   -n, --circuits N           parallel Tor circuits, 1-128 (default 8)
-      --chunk-size-mb N      piece size in MiB (default: automatic)
+      --stealth              look like one slow visitor instead of many:
+                             2 circuits (at most 4), large pieces, random
+                             pauses. Slower; see PRIVACY below
+      --chunk-size-mb N      average piece size in MiB (default: automatic)
   -r, --retries N            tries per piece before giving up (default 5)
   -t, --timeout SEC          connect / first-response timeout (default 120)
       --stall-timeout SEC    drop a connection idle this long (default 60)
@@ -86,6 +91,16 @@ TOR CONNECTION
       --verify-isolation     confirm Tor and separate circuits by asking
                              check.torproject.org (one request through Tor)
 
+CENSORED NETWORKS (bridges; used by the Tor that gonion starts)
+      --bridge 'LINE'        a bridge line from bridges.torproject.org, e.g.
+                             'obfs4 IP:PORT FINGERPRINT cert=... iat-mode=0'
+                             (repeatable)
+      --bridges-file FILE    bridge lines, one per line
+      --builtin-bridges NAME the bridges built into Tor Browser: obfs4,
+                             snowflake or meek
+      --pt-path FILE         transport program (default: lyrebird, found
+                             next to tor as Tor Browser ships it)
+
 REQUEST
   -H, --header 'Name: value' extra header, e.g. for logins (repeatable)
       --cookie 'name=value'  cookie (repeatable)
@@ -102,10 +117,20 @@ RESUMING
   are kept as NAME.gonion-part and get their real name only once complete
   and verified.
 
+PRIVACY
+  Each circuit leaves Tor at a different exit, but they all fetch the same
+  file at the same time, so the server can tell they belong together and
+  that one client is using many circuits. Pieces vary in size, are fetched
+  in random order and circuits start at random moments, which hides the
+  pattern but not the grouping. --stealth uses few circuits that rest
+  between pieces: slower, much less conspicuous. -n 1 --stealth uses a
+  single circuit and the fewest requests.
+
 SETTINGS FILE
   ~/.gonion.conf, one "key = value" per line. Keys: socks, circuits,
   retries, timeout, stall-timeout, chunk-size-mb, max-size-gb, user-agent,
-  onion-only, tor-path, no-tor-autostart. Command-line options always win.
+  onion-only, stealth, tor-path, no-tor-autostart, bridges-file,
+  builtin-bridges, pt-path. Command-line options always win.
   gonion also records the Tor it used last as tor-last-used, and
   gonion --find-tor saves its result as tor-found. Both are only hints:
   every run still checks for a newer Tor.
@@ -115,6 +140,8 @@ EXAMPLES
   gonion download -n 16 https://example.com/big.iso
   gonion download --sha256 <hex> http://example.com/file.tar.gz
   gonion download --input-list urls.txt --output-dir downloads
+  gonion download --stealth http://<56-character-address>.onion/file.zip
+  gonion download --builtin-bridges snowflake https://example.com/file.zip
 
 EXIT CODES
   0 success, 1 download failed, 2 invalid command line, 130 interrupted
@@ -171,7 +198,42 @@ type options struct {
 
 	torPath, torLastUsed, torFound, configFile string
 	noTorAutostart, socksExplicit              bool
+
+	stealth bool
+	cliSet  map[string]bool // long names of the flags given on the command line
+
+	bridges                             stringList
+	bridgesFile, builtinBridges, ptPath string
 }
+
+// bridgeOptions gathers --bridge and --bridges-file lines.
+func (o *options) bridgeOptions() (torlaunch.BridgeOptions, error) {
+	b := torlaunch.BridgeOptions{Lines: slices.Clone(o.bridges), Builtin: o.builtinBridges, PTPath: o.ptPath}
+	if o.bridgesFile != "" {
+		lines, err := torlaunch.ReadBridgesFile(o.bridgesFile)
+		if err != nil {
+			return b, fmt.Errorf("--bridges-file: %w", err)
+		}
+		b.Lines = append(b.Lines, lines...)
+	}
+	for _, l := range b.Lines {
+		if _, _, err := torlaunch.ParseBridgeLine(l); err != nil {
+			return b, fmt.Errorf("bad bridge line: %w", err)
+		}
+	}
+	return b, nil
+}
+
+// Stealth mode limits: a handful of circuits at most, each starting at a
+// random moment and resting between units.
+const (
+	stealthCircuits    = 2
+	maxStealthCircuits = 4
+	stealthStartJitter = 20 * time.Second
+	stealthPauseMin    = 5 * time.Second
+	stealthPauseMax    = 30 * time.Second
+	normalStartJitter  = 3 * time.Second
+)
 
 var aliases = map[string]string{"o": "output", "n": "circuits", "r": "retries", "t": "timeout", "H": "header", "q": "quiet", "v": "verbose"}
 
@@ -180,7 +242,8 @@ var aliases = map[string]string{"o": "output", "n": "circuits", "r": "retries", 
 var configKeys = map[string]bool{
 	"socks": true, "circuits": true, "retries": true, "timeout": true,
 	"stall-timeout": true, "chunk-size-mb": true, "max-size-gb": true, "user-agent": true,
-	"onion-only": true, "tor-path": true, "no-tor-autostart": true,
+	"onion-only": true, "tor-path": true, "no-tor-autostart": true, "stealth": true,
+	"bridges-file": true, "builtin-bridges": true, "pt-path": true,
 	"tor-last-used": true, // written by gonion itself; only a hint
 	"tor-found":     true, // written by gonion --find-tor; also only a hint
 }
@@ -235,6 +298,11 @@ func newFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	boolean(&o.skipTorCheck, "skip-tor-check")
 	str(&o.torPath, "tor-path", "")
 	boolean(&o.noTorAutostart, "no-tor-autostart")
+	boolean(&o.stealth, "stealth")
+	fs.Var(&o.bridges, "bridge", "")
+	str(&o.bridgesFile, "bridges-file", "")
+	str(&o.builtinBridges, "builtin-bridges", "")
+	str(&o.ptPath, "pt-path", "")
 	return fs
 }
 
@@ -262,6 +330,8 @@ func (o *options) validate() error {
 	switch {
 	case o.circuits < 1 || o.circuits > 128:
 		return errors.New("--circuits must be 1..128")
+	case o.stealth && o.circuits > maxStealthCircuits:
+		return fmt.Errorf("--stealth uses at most %d circuits; lower --circuits or drop --stealth", maxStealthCircuits)
 	case o.retries < 1 || o.retries > 100:
 		return errors.New("--retries must be 1..100")
 	case o.timeout < 5 || o.timeout > 3600:
@@ -280,6 +350,12 @@ func (o *options) validate() error {
 		return errors.New("--tor-path and --no-tor-autostart cannot be combined")
 	case o.torPath != "" && (o.socksExplicit || o.skipTorCheck):
 		return errors.New("--tor-path starts a private Tor, so it cannot be combined with --socks or --skip-tor-check")
+	case o.usesBridges() && (o.socksExplicit || o.skipTorCheck || o.noTorAutostart):
+		return errors.New("bridges are used by the Tor that gonion starts, so they cannot be combined with --socks, --skip-tor-check or --no-tor-autostart")
+	case o.ptPath != "" && !o.usesBridges():
+		return errors.New("--pt-path only matters with --bridge, --bridges-file or --builtin-bridges")
+	case o.builtinBridges != "" && strings.Trim(strings.ToLower(o.builtinBridges), "abcdefghijklmnopqrstuvwxyz0123456789_-") != "":
+		return errors.New("--builtin-bridges takes a name such as obfs4, snowflake or meek")
 	case o.sha != "" && o.inputList != "":
 		return errors.New("--sha256 checks one file, so it cannot be used with --input-list")
 	case o.userAgent != "" && !torclient.ValidHeaderValue(o.userAgent):
@@ -294,12 +370,34 @@ func (o *options) validate() error {
 	return torclient.ValidateSocksAddr(o.socks, o.allowRemote)
 }
 
+// applyStealth gives stealth mode its default circuit count, unless
+// --circuits was given on the command line (a settings-file value, meant
+// for normal downloads, is ignored).
+func (o *options) applyStealth() {
+	if o.stealth && !o.cliSet["circuits"] {
+		o.circuits = stealthCircuits
+	}
+}
+
+func (o *options) usesBridges() bool {
+	return len(o.bridges) > 0 || o.bridgesFile != "" || o.builtinBridges != ""
+}
+
 func applyConfig(fs *flag.FlagSet, o *options) error {
 	path, optional := o.configPath, false
 	if path == "" {
 		path, optional = config.DefaultPath(), true
 	}
 	o.configFile = path
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) {
+		name := f.Name
+		if long, ok := aliases[name]; ok {
+			name = long
+		}
+		set[name] = true
+	})
+	o.cliSet = set
 	defer func() {
 		fs.Visit(func(f *flag.Flag) { o.socksExplicit = o.socksExplicit || f.Name == "socks" })
 	}()
@@ -310,14 +408,6 @@ func applyConfig(fs *flag.FlagSet, o *options) error {
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
-	set := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) {
-		name := f.Name
-		if long, ok := aliases[name]; ok {
-			name = long
-		}
-		set[name] = true
-	})
 	for k, v := range values {
 		switch k {
 		case "tor-last-used":
@@ -435,6 +525,7 @@ func runDownload(args []string, stdout, stderr io.Writer) int {
 	if err := applyConfig(fs, &o); err != nil {
 		return usageErr("%v", err)
 	}
+	o.applyStealth()
 	if err := o.validate(); err != nil {
 		return usageErr("%v", err)
 	}
@@ -495,7 +586,11 @@ func runDownload(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	socks, torInst, err := resolveTor(ctx, &o, infof, progressOut, stderr)
+	bridgeOpts, err := o.bridgeOptions()
+	if err != nil {
+		return usageErr("%v", err)
+	}
+	socks, torInst, err := resolveTor(ctx, &o, bridgeOpts, infof, progressOut, stderr)
 	if err != nil {
 		if ctx.Err() != nil {
 			fmt.Fprintln(stderr, "\n[!] interrupted")
@@ -553,14 +648,23 @@ func runDownload(args []string, stdout, stderr io.Writer) int {
 				continue
 			}
 		}
+		if o.stealth && infof != nil && i == 0 {
+			infof("stealth mode: %d circuit(s), large pieces, random pauses between requests", o.circuits)
+		}
+		opts := fetch.Options{
+			Client:      clientCfg,
+			Workers:     o.circuits,
+			Retries:     o.retries,
+			Stall:       time.Duration(o.stall) * time.Second,
+			Logf:        logf,
+			StartJitter: normalStartJitter,
+		}
+		if o.stealth {
+			opts.StartJitter, opts.PauseMin, opts.PauseMax = stealthStartJitter, stealthPauseMin, stealthPauseMax
+		}
 		s := &fetch.Settings{
-			Options: fetch.Options{
-				Client:  clientCfg,
-				Workers: o.circuits,
-				Retries: o.retries,
-				Stall:   time.Duration(o.stall) * time.Second,
-				Logf:    logf,
-			},
+			Options:   opts,
+			Stealth:   o.stealth,
 			URL:       u.String(),
 			Output:    out,
 			Force:     o.force,

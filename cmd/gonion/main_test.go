@@ -63,6 +63,14 @@ func TestUsageErrors(t *testing.T) {
 		{"download", "--sha256", strings.Repeat("a", 64), "--input-list", "x.txt"},
 		{"download", "--tor-path", "tor", "--no-tor-autostart", onionURL},
 		{"download", "--tor-path", "tor", "--socks", "127.0.0.1:9050", onionURL},
+		// stealth and bridges
+		{"download", "--stealth", "-n", "8", onionURL},
+		{"download", "--bridge", "192.0.2.1:9001", "--socks", "127.0.0.1:9050", onionURL},
+		{"download", "--builtin-bridges", "obfs4", "--no-tor-autostart", onionURL},
+		{"download", "--pt-path", "lyrebird", onionURL},
+		{"download", "--builtin-bridges", "../x", onionURL},
+		{"download", "--bridge", "obfs4 example.com:443", onionURL},
+		{"download", "--bridges-file", "does-not-exist.txt", onionURL},
 	}
 	for _, args := range cases {
 		var out, errb bytes.Buffer
@@ -180,5 +188,30 @@ func TestFindTorTakesNoOtherArguments(t *testing.T) {
 	var out, errb bytes.Buffer
 	if code := run([]string{"download", "--find-tor", onionURL}, &out, &errb); code != exitUsage {
 		t.Errorf("download --find-tor: exit %d", code)
+	}
+}
+
+func TestStealthCircuits(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "g.conf")
+	os.WriteFile(cfg, []byte("circuits = 8\nstealth = true\n"), 0o600)
+	for _, tc := range []struct {
+		args []string
+		want int
+	}{
+		{[]string{"--config", cfg, onionURL}, stealthCircuits},
+		{[]string{"--config", cfg, "-n", "3", onionURL}, 3},
+	} {
+		var o options
+		fs := newFlagSet(&o, io.Discard)
+		if _, err := parseArgs(fs, tc.args); err != nil {
+			t.Fatal(err)
+		}
+		if err := applyConfig(fs, &o); err != nil {
+			t.Fatal(err)
+		}
+		o.applyStealth()
+		if !o.stealth || o.circuits != tc.want {
+			t.Fatalf("%v: stealth=%v circuits=%d", tc.args, o.stealth, o.circuits)
+		}
 	}
 }
