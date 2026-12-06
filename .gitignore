@@ -1,0 +1,4 @@
+/bin/
+*.gonion-part
+*.gonion-resume
+.gonion-tmp-*
