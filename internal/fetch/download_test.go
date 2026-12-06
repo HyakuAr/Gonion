@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -395,6 +396,74 @@ func TestCompressingServerFallsBackToIdentity(t *testing.T) {
 	assertFile(t, s.Output, r.data)
 	if gzipped.Load() != 1 {
 		t.Fatalf("expected exactly one compressed answer (the first probe), got %d", gzipped.Load())
+	}
+}
+
+// Some servers answer the open-ended probe plainly but compress a bounded
+// byte range. The worker must re-ask for that range uncompressed rather
+// than fail the whole download.
+func TestCompressedRangeFallsBackToIdentity(t *testing.T) {
+	var gzipped atomic.Int32
+	r := newRig(t, 300<<10, func(data []byte) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			rg := req.Header.Get("Range")
+			if strings.HasPrefix(rg, "bytes=") && !strings.HasSuffix(rg, "-") &&
+				strings.Contains(req.Header.Get("Accept-Encoding"), "gzip") {
+				gzipped.Add(1)
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Content-Range", "bytes 0-0/1")
+				w.WriteHeader(http.StatusPartialContent)
+				zw := gzip.NewWriter(w)
+				zw.Write(data)
+				zw.Close()
+				return
+			}
+			http.ServeContent(w, req, "data.bin", time.Time{}, bytes.NewReader(data))
+		})
+	})
+	s := r.settings(t)
+	s.Retries = 1 // the switch to identity must not need a spare retry
+	if err := Download(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, s.Output, r.data)
+	if gzipped.Load() == 0 {
+		t.Fatal("the server never compressed a range; the test proves nothing")
+	}
+}
+
+// A server without ranges whose first answer breaks off and whose retry
+// comes back compressed must still give the original bytes.
+func TestCompressedStreamRetryFallsBackToIdentity(t *testing.T) {
+	var calls, gzipped atomic.Int32
+	r := newRig(t, 300<<10, func(data []byte) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusOK)
+				w.Write(data[:len(data)/2])
+				panic(http.ErrAbortHandler)
+			}
+			if strings.Contains(req.Header.Get("Accept-Encoding"), "gzip") {
+				gzipped.Add(1)
+				w.Header().Del("Content-Length")
+				w.Header().Set("Content-Encoding", "gzip")
+				zw := gzip.NewWriter(w)
+				zw.Write(data)
+				zw.Close()
+				return
+			}
+			w.Write(data)
+		})
+	})
+	s := r.settings(t)
+	s.Retries = 2
+	if err := Download(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, s.Output, r.data)
+	if gzipped.Load() == 0 {
+		t.Fatal("the server never compressed a retry; the test proves nothing")
 	}
 }
 

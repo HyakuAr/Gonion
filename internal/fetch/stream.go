@@ -28,6 +28,15 @@ func Stream(ctx context.Context, opt Options, t *Target, f *os.File, maxSize int
 		if ctx.Err() != nil {
 			return 0, context.Cause(ctx)
 		}
+		if errors.Is(err, errCompressed) && !opt.Client.IdentityEncoding {
+			c := *opt.Client // opt is this call's own copy
+			c.IdentityEncoding = true
+			opt.Client = &c
+			last = err
+			opt.logf("server compressed the file; asking for it uncompressed")
+			attempt-- // the switch happens once and does not use up a retry
+			continue
+		}
 		if IsPermanent(err) {
 			return 0, err
 		}

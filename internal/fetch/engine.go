@@ -22,6 +22,10 @@ const bufSize = 256 << 10
 
 var errOverlong = errors.New("server sent more bytes than requested")
 
+// errCompressedRange wraps errCompressed, so a worker can tell it apart
+// and retry the unit uncompressed.
+var errCompressedRange = fmt.Errorf("%w: a compressed byte range is not a piece of the file itself", errCompressed)
+
 // Job is one ranged download handed to the worker pool.
 type Job struct {
 	URL    string
@@ -124,6 +128,10 @@ type worker struct {
 	job *Job
 	cl  *torclient.Client
 	buf []byte
+	// identity is set once the server compressed a unit: this worker's
+	// next circuits ask for the file uncompressed. The probe may have been
+	// answered plainly while a byte range comes back compressed.
+	identity bool
 }
 
 func (w *worker) closeClient() {
@@ -139,7 +147,13 @@ func (w *worker) unit(ctx context.Context, c plan.Chunk) error {
 	var last error
 	for attempt := 1; attempt <= w.opt.Retries; attempt++ {
 		if w.cl == nil {
-			cl, err := w.opt.Client.NewClient()
+			cfg := w.opt.Client
+			if w.identity && !cfg.IdentityEncoding {
+				c := *cfg
+				c.IdentityEncoding = true
+				cfg = &c
+			}
+			cl, err := cfg.NewClient()
 			if err != nil {
 				return permanent(err)
 			}
@@ -158,6 +172,14 @@ func (w *worker) unit(ctx context.Context, c plan.Chunk) error {
 		}
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
+		}
+		if errors.Is(err, errCompressed) && !w.identity && !w.opt.Client.IdentityEncoding {
+			w.identity = true
+			last = err
+			w.closeClient()
+			w.opt.logf("bytes %d-%d: server compressed the range; asking for it uncompressed", c.Start, c.End)
+			attempt-- // the switch happens once and does not use up a retry
+			continue
 		}
 		if IsPermanent(err) {
 			return err
@@ -202,7 +224,7 @@ func (w *worker) attempt(ctx context.Context, c plan.Chunk, done int64) (int64, 
 func (j *Job) check(resp *http.Response, start, end int64) error {
 	want := end - start + 1
 	if compressed(resp) {
-		return permanent(errors.New("server sent a compressed byte range, which is not a piece of the file itself"))
+		return permanent(errCompressedRange)
 	}
 	if j.ETag != "" {
 		if et := resp.Header.Get("ETag"); et != "" && et != j.ETag {
