@@ -20,6 +20,7 @@ import (
 	"gonion/internal/config"
 	"gonion/internal/fetch"
 	"gonion/internal/fsutil"
+	"gonion/internal/onion"
 	"gonion/internal/torclient"
 )
 
@@ -34,38 +35,85 @@ const (
 	maxURLLen     = 8192
 )
 
-const usageText = `gonion %s: parallel multi-circuit downloads over Tor
+const usageText = `gonion %s - fast, private downloads over Tor
 
-Usage:
-  gonion download [flags] <URL>
-  gonion download [flags] --input-list <file>
-  gonion version
+Every connection goes through Tor, for .onion sites and normal websites
+alike, and each parallel connection uses its own Tor circuit.
 
-Download flags:
-  -o, --output PATH        output file (single URL only; default: name from URL)
-      --output-dir DIR     directory for downloads (default: current directory)
-      --input-list FILE    download every URL in FILE (one per line, # comments)
-  -n, --circuits N         parallel Tor circuits (default 8, max 128)
-      --chunk-size-mb N    unit size in MiB (default: automatic)
-  -r, --retries N          attempts per unit before giving up (default 5)
-  -t, --timeout SEC        connect + response-header timeout (default 120)
-      --stall-timeout SEC  abort a transfer idle this long (default 60)
-      --max-size-gb N      refuse files larger than N GiB (default 100)
-      --sha256 HEX         expected SHA-256 of the whole file
-  -H, --header 'K: V'      extra request header (repeatable)
-      --cookie 'a=b'       cookie (repeatable)
-      --user-agent UA      override the User-Agent (default: Tor Browser's)
-      --socks ADDR         Tor SOCKS address (default 127.0.0.1:9050)
-      --allow-remote-socks allow a non-loopback SOCKS address
-      --follow-redirects   follow same-host redirects (refused by default)
-      --verify-isolation   check via check.torproject.org that the port is
-                           Tor and that circuits are isolated (contacts the
-                           Tor Project's clearnet check service)
-      --no-resume          write no resume file; delete partial data on failure
-      --force              replace an existing output file
-      --config FILE        defaults file (default: ~/.gonion.conf if present)
-  -q, --quiet              only print results and errors
-  -v, --verbose            log every retry
+USAGE
+  gonion download [options] <URL>
+  gonion download [options] --input-list <file>
+  gonion version | help
+
+BEFORE YOU START
+  Tor must be running. gonion connects to 127.0.0.1:9050 (the Tor service)
+  and checks that it really is Tor. Using Tor Browser instead? Keep it open
+  and add:  --socks 127.0.0.1:9150
+
+SAVING
+  -o, --output PATH          save as PATH (default: name taken from the URL)
+      --output-dir DIR       folder to save into (default: current folder)
+      --input-list FILE      download every URL in FILE, one per line
+      --force                replace a file that already exists
+
+SPEED
+  -n, --circuits N           parallel Tor circuits, 1-128 (default 8)
+      --chunk-size-mb N      piece size in MiB (default: automatic)
+  -r, --retries N            tries per piece before giving up (default 5)
+  -t, --timeout SEC          connect / first-response timeout (default 120)
+      --stall-timeout SEC    drop a connection idle this long (default 60)
+
+SAFETY
+      --sha256 HEX           check the finished file against this hash
+      --max-size-gb N        refuse files bigger than N GiB (default 100)
+      --onion-only           refuse every address that is not .onion
+      --allow-insecure-http  allow plain http:// to normal websites. The Tor
+                             exit relay can read and alter such downloads,
+                             so this is refused unless --sha256 is given
+      --follow-redirects     follow redirects within the same site
+                             (default: refuse all redirects)
+
+TOR CONNECTION
+      --socks ADDR           Tor SOCKS address (default 127.0.0.1:9050)
+      --skip-tor-check       don't check that ADDR is Tor (e.g. for Arti)
+      --allow-remote-socks   allow a SOCKS address on another machine
+      --verify-isolation     confirm Tor and separate circuits by asking
+                             check.torproject.org (one request through Tor)
+
+REQUEST
+  -H, --header 'Name: value' extra header, e.g. for logins (repeatable)
+      --cookie 'name=value'  cookie (repeatable)
+      --user-agent UA        User-Agent (default: the same as Tor Browser)
+
+OTHER
+      --no-resume            keep no resume data or partial files
+      --config FILE          settings file (default: ~/.gonion.conf, if present)
+  -q, --quiet                print only results and errors
+  -v, --verbose              show every retry
+
+RESUMING
+  Interrupted or failed? Run the same command again. Unfinished downloads
+  are kept as NAME.gonion-part and get their real name only once complete
+  and verified.
+
+SETTINGS FILE
+  ~/.gonion.conf, one "key = value" per line. Keys: socks, circuits,
+  retries, timeout, stall-timeout, chunk-size-mb, max-size-gb, user-agent,
+  onion-only. Command-line options always win.
+
+EXAMPLES
+  gonion download http://<56-character-address>.onion/file.zip
+  gonion download --socks 127.0.0.1:9150 -n 16 https://example.com/big.iso
+  gonion download --sha256 <hex> http://example.com/file.tar.gz
+  gonion download --input-list urls.txt --output-dir downloads
+
+EXIT CODES
+  0 success, 1 download failed, 2 invalid command line, 130 interrupted
+`
+
+const shortUsage = `usage: gonion download [options] <URL>
+       gonion download [options] --input-list <file>
+Run "gonion help" for all options and examples.
 `
 
 func main() {
@@ -74,7 +122,7 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintf(stderr, usageText, version)
+		fmt.Fprint(stderr, shortUsage)
 		return exitUsage
 	}
 	switch args[0] {
@@ -108,6 +156,7 @@ type options struct {
 	maxGB                                                                 int64
 	headers, cookies                                                      stringList
 	follow, verifyIsolation, allowRemote, noResume, force, quiet, verbose bool
+	allowInsecureHTTP, onionOnly, skipTorCheck                            bool
 }
 
 var aliases = map[string]string{"o": "output", "n": "circuits", "r": "retries", "t": "timeout", "H": "header", "q": "quiet", "v": "verbose"}
@@ -117,6 +166,7 @@ var aliases = map[string]string{"o": "output", "n": "circuits", "r": "retries", 
 var configKeys = map[string]bool{
 	"socks": true, "circuits": true, "retries": true, "timeout": true,
 	"stall-timeout": true, "chunk-size-mb": true, "max-size-gb": true, "user-agent": true,
+	"onion-only": true,
 }
 
 func newFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
@@ -164,6 +214,9 @@ func newFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	boolean(&o.force, "force")
 	boolean(&o.quiet, "quiet", "q")
 	boolean(&o.verbose, "verbose", "v")
+	boolean(&o.allowInsecureHTTP, "allow-insecure-http")
+	boolean(&o.onionOnly, "onion-only")
+	boolean(&o.skipTorCheck, "skip-tor-check")
 	return fs
 }
 
@@ -203,6 +256,10 @@ func (o *options) validate() error {
 		return errors.New("--max-size-gb must be 1..1048576")
 	case o.quiet && o.verbose:
 		return errors.New("--quiet and --verbose cannot be combined")
+	case o.onionOnly && o.verifyIsolation:
+		return errors.New("--verify-isolation contacts check.torproject.org, which --onion-only forbids")
+	case o.sha != "" && o.inputList != "":
+		return errors.New("--sha256 checks one file, so it cannot be used with --input-list")
 	case o.userAgent != "" && !torclient.ValidHeaderValue(o.userAgent):
 		return errors.New("--user-agent contains control characters")
 	}
@@ -267,6 +324,28 @@ func parseURL(raw string) (*url.URL, error) {
 	}
 	u.Fragment, u.RawFragment = "", ""
 	return u, nil
+}
+
+// checkURLPolicy applies the privacy rules: onion addresses must be valid
+// v3 addresses, --onion-only forbids everything else, and plain HTTP to a
+// normal website (readable and alterable by the exit relay) needs either
+// a hash to verify or an explicit opt-in.
+func checkURLPolicy(u *url.URL, o *options) error {
+	host := u.Hostname()
+	if onion.IsOnion(host) {
+		if err := onion.Validate(host); err != nil {
+			return fmt.Errorf("%s: %w", u.Redacted(), err)
+		}
+		return nil
+	}
+	if o.onionOnly {
+		return fmt.Errorf("%s is not a .onion address (--onion-only)", u.Redacted())
+	}
+	if u.Scheme == "http" && o.sha == "" && !o.allowInsecureHTTP {
+		return fmt.Errorf("%s uses plain http:// to a normal website, which the Tor exit relay can read and alter; "+
+			"use https://, give --sha256, or pass --allow-insecure-http", u.Redacted())
+	}
+	return nil
 }
 
 func readURLList(path string) ([]string, error) {
@@ -349,6 +428,9 @@ func runDownload(args []string, stdout, stderr io.Writer) int {
 		if urls[i], err = parseURL(raw); err != nil {
 			return usageErr("%v", err)
 		}
+		if err := checkURLPolicy(urls[i], &o); err != nil {
+			return usageErr("%v", err)
+		}
 	}
 
 	extra := http.Header{}
@@ -387,6 +469,12 @@ func runDownload(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if !o.skipTorCheck {
+		if err := torclient.CheckIsTor(ctx, o.socks); err != nil {
+			fmt.Fprintf(stderr, "[-] %v\n", err)
+			return exitFail
+		}
+	}
 	if o.verifyIsolation {
 		if infof != nil {
 			infof("checking that the SOCKS port is Tor and circuits are isolated...")
@@ -413,8 +501,8 @@ func runDownload(args []string, stdout, stderr io.Writer) int {
 			if len(urls) > 1 {
 				infof("(%d/%d) %s", i+1, len(urls), u.Redacted())
 			}
-			if u.Scheme == "http" && !strings.HasSuffix(strings.ToLower(u.Hostname()), ".onion") {
-				infof("warning: plain HTTP to a non-onion host: the Tor exit relay can read and alter this download; use https or --sha256")
+			if u.Scheme == "http" && !onion.IsOnion(u.Hostname()) && o.sha == "" {
+				infof("warning: plain http:// download allowed by --allow-insecure-http; the Tor exit relay can read and alter it")
 			}
 		}
 		if dir := filepath.Dir(out); dir != "." {

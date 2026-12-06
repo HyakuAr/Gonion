@@ -7,11 +7,15 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 )
 
 type Server struct {
 	ln     net.Listener
 	target string
+
+	// NotTor makes the server stop answering HTTP probes the way Tor does.
+	NotTor atomic.Bool
 
 	mu    sync.Mutex
 	users map[string]int
@@ -81,7 +85,16 @@ func (s *Server) handle(c net.Conn) {
 	defer c.Close()
 
 	var hdr [2]byte
-	if _, err := io.ReadFull(c, hdr[:]); err != nil || hdr[0] != 5 {
+	if _, err := io.ReadFull(c, hdr[:]); err != nil {
+		return
+	}
+	if hdr[0] == 'G' { // an HTTP request, as sent by torclient.CheckIsTor
+		if !s.NotTor.Load() {
+			_, _ = io.WriteString(c, "HTTP/1.0 501 Tor is not an HTTP Proxy\r\n\r\n")
+		}
+		return
+	}
+	if hdr[0] != 5 {
 		return
 	}
 	methods := make([]byte, hdr[1])

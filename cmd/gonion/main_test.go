@@ -2,21 +2,26 @@ package main
 
 import (
 	"bytes"
+	"flag"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gonion/internal/testsocks"
 )
+
+const onionURL = "http://2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion/f"
 
 func TestParseArgsInterleaved(t *testing.T) {
 	var o options
 	fs := newFlagSet(&o, io.Discard)
-	pos, err := parseArgs(fs, []string{"-n", "4", "http://x.onion/a", "-q", "--", "-weird"})
+	pos, err := parseArgs(fs, []string{"-n", "4", onionURL, "-q", "--", "-weird"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o.circuits != 4 || !o.quiet || len(pos) != 2 || pos[0] != "http://x.onion/a" || pos[1] != "-weird" {
+	if o.circuits != 4 || !o.quiet || len(pos) != 2 || pos[0] != onionURL || pos[1] != "-weird" {
 		t.Fatalf("got %+v %v", o, pos)
 	}
 }
@@ -41,13 +46,19 @@ func TestUsageErrors(t *testing.T) {
 	t.Setenv("USERPROFILE", t.TempDir())
 	cases := [][]string{
 		{"download"},
-		{"download", "-n", "0", "http://x.onion/f"},
-		{"download", "--socks", "8.8.8.8:9050", "http://x.onion/f"},
-		{"download", "--sha256", "abc", "http://x.onion/f"},
-		{"download", "-q", "-v", "http://x.onion/f"},
-		{"download", "-H", "Range: bytes=0-1", "http://x.onion/f"},
-		{"download", "http://x.onion/a", "http://x.onion/b"},
+		{"download", "-n", "0", onionURL},
+		{"download", "--socks", "8.8.8.8:9050", onionURL},
+		{"download", "--sha256", "abc", onionURL},
+		{"download", "-q", "-v", onionURL},
+		{"download", "-H", "Range: bytes=0-1", onionURL},
+		{"download", onionURL, onionURL},
 		{"bogus"},
+		// privacy policy
+		{"download", "http://x.onion/f"},                             // invalid onion address
+		{"download", "http://example.com/f"},                         // plain http to clearnet
+		{"download", "--onion-only", "https://example.com/f"},        // clearnet with --onion-only
+		{"download", "--onion-only", "--verify-isolation", onionURL}, // contradictory
+		{"download", "--sha256", strings.Repeat("a", 64), "--input-list", "x.txt"},
 	}
 	for _, args := range cases {
 		var out, errb bytes.Buffer
@@ -63,7 +74,7 @@ func TestConfigAppliedButFlagsWin(t *testing.T) {
 	os.WriteFile(cfg, []byte("circuits = 3\nretries = 9\n"), 0o600)
 	var o options
 	fs := newFlagSet(&o, io.Discard)
-	if _, err := parseArgs(fs, []string{"--config", cfg, "-r", "2", "http://x.onion/f"}); err != nil {
+	if _, err := parseArgs(fs, []string{"--config", cfg, "-r", "2", onionURL}); err != nil {
 		t.Fatal(err)
 	}
 	if err := applyConfig(fs, &o); err != nil {
@@ -75,5 +86,49 @@ func TestConfigAppliedButFlagsWin(t *testing.T) {
 	os.WriteFile(cfg, []byte("header = X: y\n"), 0o600)
 	if err := applyConfig(newFlagSet(&options{configPath: cfg}, io.Discard), &options{configPath: cfg}); err == nil {
 		t.Fatal("non-whitelisted config key accepted")
+	}
+}
+
+// Policy checks that pass must reach the Tor check, which then decides.
+func TestPolicyAllowsAndTorCheckGates(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	proxy, err := testsocks.Start("127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	proxy.NotTor.Store(true)
+	allowed := [][]string{
+		{"download", "--socks", proxy.Addr(), "https://example.com/f"},
+		{"download", "--socks", proxy.Addr(), "--allow-insecure-http", "http://example.com/f"},
+		{"download", "--socks", proxy.Addr(), "--sha256", strings.Repeat("a", 64), "http://example.com/f"},
+		{"download", "--socks", proxy.Addr(), "--onion-only", onionURL},
+	}
+	for _, args := range allowed {
+		var out, errb bytes.Buffer
+		code := run(args, &out, &errb)
+		if code != exitFail || !strings.Contains(errb.String(), "does not identify as Tor") {
+			t.Errorf("%v: exit %d, stderr %q", args, code, errb.String())
+		}
+	}
+}
+
+func TestHelpMentionsEveryFlag(t *testing.T) {
+	var o options
+	fs := newFlagSet(&o, io.Discard)
+	fs.VisitAll(func(f *flag.Flag) {
+		prefix := "--"
+		if len(f.Name) == 1 {
+			prefix = "-"
+		}
+		if !strings.Contains(usageText, prefix+f.Name) {
+			t.Errorf("help does not mention %s%s", prefix, f.Name)
+		}
+	})
+	for _, line := range strings.Split(usageText, "\n") {
+		if len(line) > 80 {
+			t.Errorf("help line over 80 columns: %q", line)
+		}
 	}
 }

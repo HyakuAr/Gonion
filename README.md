@@ -23,8 +23,10 @@ unit M ─┘
 ## Requirements
 
 - Go 1.27+ to build
-- Tor with a SOCKS port. `IsolateSOCKSAuth` is on by default; to be explicit:
-  `SocksPort 9050 IsolateSOCKSAuth`
+- Tor running locally: the Tor service (port 9050) or Tor Browser kept open
+  (port 9150, pass `--socks 127.0.0.1:9150`). Gonion checks the port really
+  is Tor before using it. `IsolateSOCKSAuth` is on by default in Tor; to be
+  explicit: `SocksPort 9050 IsolateSOCKSAuth`
 
 ## Build
 
@@ -57,6 +59,9 @@ gonion download [flags] --input-list urls.txt --output-dir downloads
 | `--socks` | Tor SOCKS address (loopback IP or `localhost`) | 127.0.0.1:9050 |
 | `--allow-remote-socks` | permit a non-loopback SOCKS address | off |
 | `--follow-redirects` | follow **same-host** redirects only | off |
+| `--onion-only` | refuse every non-`.onion` address | off |
+| `--allow-insecure-http` | allow plain `http://` to normal websites | off (allowed anyway with `--sha256`) |
+| `--skip-tor-check` | don't check the SOCKS port is Tor (e.g. Arti) | off |
 | `--verify-isolation` | confirm Tor + isolation via check.torproject.org | off |
 | `--no-resume` | no resume file; delete partial data on failure | off |
 | `--force` | replace an existing output file | off |
@@ -78,6 +83,7 @@ stall-timeout = 90
 chunk-size-mb = 32
 max-size-gb = 200
 user-agent = "Mozilla/5.0 (Windows NT 10.0; rv:140.0) Gecko/20100101 Firefox/140.0"
+onion-only = true
 ```
 
 Headers, cookies and output paths are deliberately not configurable from the
@@ -86,6 +92,15 @@ file. On Unix a config file that other users can write is refused.
 ## Security design
 
 **Network**
+- Before anything else, the SOCKS port must prove it is Tor: a plain HTTP
+  request to a Tor SOCKS port gets "Tor is not an HTTP Proxy" back. This is a
+  local check; no traffic leaves the machine.
+- Onion addresses are checked against the v3 format and its built-in
+  SHA3 checksum, so typos and dead v2 addresses fail before any request.
+- Plain `http://` to a normal website is refused, because the exit relay can
+  read and alter it, unless `--sha256` proves the result or
+  `--allow-insecure-http` is given. `--onion-only` refuses normal websites
+  altogether, so no exit relay is ever involved.
 - `Proxy` is nil, so `HTTP_PROXY` and similar environment variables can never
   route traffic around Tor.
 - Hostnames go to Tor unresolved (SOCKS5 ATYP domain). There are no local DNS
@@ -98,8 +113,6 @@ file. On Unix a config file that other users can write is refused.
   redirects are followed and https never downgrades to http.
 - HTTP/1.1 only, no transparent decompression, 64 KiB response-header cap,
   timeouts on connect, SOCKS handshake, TLS, headers and idle transfers.
-- A warning is printed for plain `http://` to non-onion hosts, because exit
-  relays can read and alter that traffic.
 
 **Untrusted server responses**
 - `Content-Range` is parsed strictly (fuzz-tested). It must match the exact
