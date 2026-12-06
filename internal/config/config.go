@@ -135,3 +135,53 @@ func Load(path string, optional bool, allowed map[string]bool) (map[string]strin
 	}
 	return m, nil
 }
+
+// SetKey sets `key = "value"` in the config file at path, keeping every
+// other line (comments included) unchanged, and creates the file
+// (owner-only) if needed. The value cannot contain quotes or control
+// characters, so it always round-trips through Parse.
+func SetKey(path, key, value string) error {
+	if strings.ContainsRune(value, '"') {
+		return errors.New("value contains a double quote")
+	}
+	if _, err := checkClean(value); err != nil {
+		return err
+	}
+	exists, err := fsutil.RegularOrMissing(path)
+	if err != nil {
+		return err
+	}
+	var lines []string
+	if exists {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if len(data) > maxFileSize {
+			return errors.New("config file too large")
+		}
+		text := strings.TrimRight(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+		if text != "" {
+			lines = strings.Split(text, "\n")
+		}
+	} else {
+		lines = []string{"# gonion settings (see: gonion help)"}
+	}
+	newLine := key + ` = "` + value + `"`
+	replaced := false
+	for i, l := range lines {
+		t := strings.TrimSpace(l)
+		if t == "" || t[0] == '#' {
+			continue
+		}
+		k, _, ok := strings.Cut(t, "=")
+		if ok && strings.ReplaceAll(strings.ToLower(strings.TrimSpace(k)), "_", "-") == key {
+			lines[i] = newLine
+			replaced = true
+		}
+	}
+	if !replaced {
+		lines = append(lines, newLine)
+	}
+	return fsutil.WriteFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"))
+}

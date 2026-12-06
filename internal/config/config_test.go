@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -59,4 +61,27 @@ func FuzzParse(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestSetKey(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "g.conf")
+	allow := map[string]bool{"circuits": true, "tor-last-used": true}
+	if err := SetKey(p, "tor-last-used", `C:\Program Files\Tor\tor.exe`); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(p, []byte("# keep me\ncircuits = 4 # mine\r\ntor_last_used = \"/old/tor\"\n"), 0o600)
+	if err := SetKey(p, "tor-last-used", "/usr/bin/tor"); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(p)
+	if !strings.Contains(string(b), "# keep me\ncircuits = 4 # mine\n") || strings.Count(string(b), "tor") != 2 {
+		t.Fatalf("file not preserved:\n%s", b)
+	}
+	m, err := Parse(strings.NewReader(string(b)), allow)
+	if err != nil || m["tor-last-used"] != "/usr/bin/tor" || m["circuits"] != "4" {
+		t.Fatalf("%v %v", m, err)
+	}
+	if SetKey(p, "tor-last-used", `a"b`) == nil || SetKey(p, "tor-last-used", "a\nb") == nil {
+		t.Fatal("unsafe value accepted")
+	}
 }

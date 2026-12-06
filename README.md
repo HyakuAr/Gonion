@@ -23,10 +23,75 @@ unit M ─┘
 ## Requirements
 
 - Go 1.27+ to build
-- Tor running locally: the Tor service (port 9050) or Tor Browser kept open
-  (port 9150, pass `--socks 127.0.0.1:9150`). Gonion checks the port really
-  is Tor before using it. `IsolateSOCKSAuth` is on by default in Tor; to be
-  explicit: `SocksPort 9050 IsolateSOCKSAuth`
+- Tor 0.4.8 or newer installed. You don't have to start it yourself; see
+  below.
+
+## Finding and starting Tor
+
+Gonion picks Tor in this order:
+
+1. `--socks ADDR` if you gave it (checked to really be Tor).
+2. A Tor that is already running on 127.0.0.1:9050 (Tor service), then
+   127.0.0.1:9150 (Tor Browser). Each port must answer like Tor does, so an
+   unrelated program on that port is never used.
+3. Otherwise Gonion starts its own Tor, and stops it when it exits:
+   - It collects every `tor` / `tor.exe` it can find: the Tor it used last
+     time, every `tor` on `PATH`, the usual install folders (Tor Browser, Tor
+     Expert Bundle, Homebrew, MacPorts, `/usr/sbin`, Snap...), and a search
+     of the local disks. The search covers your home folder, Program Files
+     and every other fixed drive on Windows (network and USB drives are
+     left out), or your home, `/opt`, `/usr/local` and `/Applications` on
+     Unix. It goes 8 folders deep, skips caches and package folders
+     (`node_modules`, `.git`, `site-packages`, `Temp`...), never follows
+     links, and gives up after 20 seconds. It normally takes a few seconds,
+     and runs every time, so a Tor installed or updated since the last run
+     is always considered. `--tor-path FILE` skips all this and uses only
+     FILE.
+   - It does not trust a file just because it is called `tor`, and it does
+     not run every one it finds. Each binary's version is read from the
+     file itself (Tor embeds its version string many times), and only the
+     newest one is run, as `tor --version` with a clean environment (no
+     `LD_PRELOAD`/`DYLD_*`). It must answer like Tor and report the same
+     version that was read from the file; if not, it is dropped and the
+     next one is tried. Anything older than 0.4.8 is dropped without ever
+     being run. On Unix it also drops a binary that other users could
+     replace (group/world-writable file or folder, or owned by someone
+     other than you or root).
+   - The newest version is used, every run. The Tor used last time is only
+     one candidate among the others, so installing a newer Tor later is
+     picked up automatically, with a note saying it switched. `-v` lists
+     every Tor found and why the others were not used.
+   - The chosen path is saved as `tor-last-used` in the settings file.
+   - Tor runs with its own data folder (`%AppData%\gonion\tor` on Windows,
+     `~/.config/gonion/tor` on Linux, `~/Library/Application
+     Support/gonion/tor` on macOS), so later starts take seconds instead of
+     downloading the whole directory again. Its SOCKS and control ports are
+     picked by Tor on 127.0.0.1, the control port needs a cookie in that
+     folder, and Tor is told to exit if Gonion dies.
+   - Progress is shown while it connects:
+     `connecting to Tor: 45% Asking for relay descriptors`.
+   - If the Tor network says that version is obsolete or not recommended,
+     Gonion warns you to update it (even with `-q`).
+
+The quick search can miss a Tor buried deeper than 8 folders or inside a
+skipped folder. For that, run once:
+
+```
+gonion --find-tor
+```
+
+It scans every local disk completely (every fixed drive on Windows, `/` on
+Linux and macOS minus `/proc`, `/sys`, `/dev` and `/run`), with no depth
+limit and only the recycle bin skipped. It shows a live count, can take
+several minutes, and Ctrl+C stops it without saving anything. It accepts no
+other options. The newest usable Tor it finds is checked exactly like above
+and saved as `tor-found` in the settings file. Like `tor-last-used`, that
+is only one more candidate on every run: a newer Tor found later
+still wins.
+
+`--no-tor-autostart` turns step 3 off. `--tor-path PATH` forces one binary
+(it is still checked). With a Tor of your own, `IsolateSOCKSAuth` is on by
+default; to be explicit: `SocksPort 9050 IsolateSOCKSAuth`.
 
 ## Build
 
@@ -56,7 +121,9 @@ gonion download [flags] --input-list urls.txt --output-dir downloads
 | `-H, --header` | extra header `'Name: value'` (repeatable) | |
 | `--cookie` | cookie `'a=b'` (repeatable) | |
 | `--user-agent` | override User-Agent | Tor Browser's |
-| `--socks` | Tor SOCKS address (loopback IP or `localhost`) | 127.0.0.1:9050 |
+| `--socks` | Tor SOCKS address (loopback IP or `localhost`) | 9050, then 9150, then start Tor |
+| `--tor-path` | use this Tor binary when starting Tor | newest one found |
+| `--no-tor-autostart` | never start Tor; fail if none is running | off |
 | `--allow-remote-socks` | permit a non-loopback SOCKS address | off |
 | `--follow-redirects` | follow **same-host** redirects only | off |
 | `--onion-only` | refuse every non-`.onion` address | off |
@@ -84,7 +151,13 @@ chunk-size-mb = 32
 max-size-gb = 200
 user-agent = "Mozilla/5.0 (Windows NT 10.0; rv:140.0) Gecko/20100101 Firefox/140.0"
 onion-only = true
+tor-path = "C:\path\to\tor.exe"
+no-tor-autostart = false
 ```
+
+Gonion writes two keys itself: `tor-last-used`, the Tor it started last
+time, and `tor-found`, the result of `gonion --find-tor`. They are hints for
+the next search, not settings; to force a binary use `tor-path`. Your comments and other lines are kept when it is updated.
 
 Headers, cookies and output paths are deliberately not configurable from the
 file. On Unix a config file that other users can write is refused.

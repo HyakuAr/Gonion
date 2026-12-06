@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"flag"
 	"io"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"gonion/internal/testsocks"
+	"gonion/internal/torclient"
 )
 
 const onionURL = "http://2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion/f"
@@ -59,6 +61,8 @@ func TestUsageErrors(t *testing.T) {
 		{"download", "--onion-only", "https://example.com/f"},        // clearnet with --onion-only
 		{"download", "--onion-only", "--verify-isolation", onionURL}, // contradictory
 		{"download", "--sha256", strings.Repeat("a", 64), "--input-list", "x.txt"},
+		{"download", "--tor-path", "tor", "--no-tor-autostart", onionURL},
+		{"download", "--tor-path", "tor", "--socks", "127.0.0.1:9050", onionURL},
 	}
 	for _, args := range cases {
 		var out, errb bytes.Buffer
@@ -130,5 +134,51 @@ func TestHelpMentionsEveryFlag(t *testing.T) {
 		if len(line) > 80 {
 			t.Errorf("help line over 80 columns: %q", line)
 		}
+	}
+}
+
+func TestNoTorAutostartReportsMissingTor(t *testing.T) {
+	for _, addr := range wellKnownSocks {
+		if torclient.CheckIsTor(context.Background(), addr) == nil {
+			t.Skipf("a real Tor is running on %s", addr)
+		}
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	var out, errb bytes.Buffer
+	code := run([]string{"download", "--no-tor-autostart", onionURL}, &out, &errb)
+	if code != exitFail || !strings.Contains(errb.String(), "no Tor is running") {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+}
+
+func TestConfigTorLastUsedIsAHintNotAFlag(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "g.conf")
+	os.WriteFile(cfg, []byte("tor-last-used = \"/opt/tor/bin/tor\"\ntor-found = \"/srv/tor/tor\"\nsocks = 127.0.0.1:9150\n"), 0o600)
+	var o options
+	fs := newFlagSet(&o, io.Discard)
+	if _, err := parseArgs(fs, []string{"--config", cfg, onionURL}); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyConfig(fs, &o); err != nil {
+		t.Fatal(err)
+	}
+	if o.torLastUsed != "/opt/tor/bin/tor" || o.torFound != "/srv/tor/tor" || o.torPath != "" || !o.socksExplicit || o.configFile != cfg {
+		t.Fatalf("%+v", o)
+	}
+}
+
+func TestFindTorTakesNoOtherArguments(t *testing.T) {
+	for _, extra := range [][]string{{"-v"}, {"--config", "x.conf"}, {onionURL}} {
+		var out, errb bytes.Buffer
+		code := run(append([]string{"--find-tor"}, extra...), &out, &errb)
+		if code != exitUsage || !strings.Contains(errb.String(), "takes no other arguments") {
+			t.Errorf("%v: exit %d, stderr %q", extra, code, errb.String())
+		}
+	}
+	// It is not a download option either.
+	var out, errb bytes.Buffer
+	if code := run([]string{"download", "--find-tor", onionURL}, &out, &errb); code != exitUsage {
+		t.Errorf("download --find-tor: exit %d", code)
 	}
 }

@@ -43,12 +43,16 @@ alike, and each parallel connection uses its own Tor circuit.
 USAGE
   gonion download [options] <URL>
   gonion download [options] --input-list <file>
+  gonion --find-tor          scan every local disk for Tor and remember the
+                             newest in the settings file (takes no options)
   gonion version | help
 
 BEFORE YOU START
-  Tor must be running. gonion connects to 127.0.0.1:9050 (the Tor service)
-  and checks that it really is Tor. Using Tor Browser instead? Keep it open
-  and add:  --socks 127.0.0.1:9150
+  Tor must be installed (Tor Browser, the Tor Expert Bundle or your system's
+  tor package). There is nothing to start by hand: gonion uses a Tor that is
+  already running (port 9050, then Tor Browser's 9150). If none is running,
+  it searches this computer's disks for Tor, starts its own copy of the
+  newest version found and stops it on exit (-v lists every Tor found).
 
 SAVING
   -o, --output PATH          save as PATH (default: name taken from the URL)
@@ -74,8 +78,10 @@ SAFETY
                              (default: refuse all redirects)
 
 TOR CONNECTION
-      --socks ADDR           Tor SOCKS address (default 127.0.0.1:9050)
-      --skip-tor-check       don't check that ADDR is Tor (e.g. for Arti)
+      --socks ADDR           use only the Tor at this SOCKS address
+      --tor-path FILE        start this tor binary instead of the newest found
+      --no-tor-autostart     never start Tor; fail if none is running
+      --skip-tor-check       don't check that --socks is Tor (e.g. for Arti)
       --allow-remote-socks   allow a SOCKS address on another machine
       --verify-isolation     confirm Tor and separate circuits by asking
                              check.torproject.org (one request through Tor)
@@ -99,11 +105,14 @@ RESUMING
 SETTINGS FILE
   ~/.gonion.conf, one "key = value" per line. Keys: socks, circuits,
   retries, timeout, stall-timeout, chunk-size-mb, max-size-gb, user-agent,
-  onion-only. Command-line options always win.
+  onion-only, tor-path, no-tor-autostart. Command-line options always win.
+  gonion also records the Tor it used last as tor-last-used, and
+  gonion --find-tor saves its result as tor-found. Both are only hints:
+  every run still checks for a newer Tor.
 
 EXAMPLES
   gonion download http://<56-character-address>.onion/file.zip
-  gonion download --socks 127.0.0.1:9150 -n 16 https://example.com/big.iso
+  gonion download -n 16 https://example.com/big.iso
   gonion download --sha256 <hex> http://example.com/file.tar.gz
   gonion download --input-list urls.txt --output-dir downloads
 
@@ -128,6 +137,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "download", "dl":
 		return runDownload(args[1:], stdout, stderr)
+	case "--find-tor":
+		return runFindTor(args[1:], stdout, stderr)
 	case "version", "--version", "-version":
 		fmt.Fprintln(stdout, "gonion", version)
 		return exitOK
@@ -157,6 +168,9 @@ type options struct {
 	headers, cookies                                                      stringList
 	follow, verifyIsolation, allowRemote, noResume, force, quiet, verbose bool
 	allowInsecureHTTP, onionOnly, skipTorCheck                            bool
+
+	torPath, torLastUsed, torFound, configFile string
+	noTorAutostart, socksExplicit              bool
 }
 
 var aliases = map[string]string{"o": "output", "n": "circuits", "r": "retries", "t": "timeout", "H": "header", "q": "quiet", "v": "verbose"}
@@ -166,7 +180,9 @@ var aliases = map[string]string{"o": "output", "n": "circuits", "r": "retries", 
 var configKeys = map[string]bool{
 	"socks": true, "circuits": true, "retries": true, "timeout": true,
 	"stall-timeout": true, "chunk-size-mb": true, "max-size-gb": true, "user-agent": true,
-	"onion-only": true,
+	"onion-only": true, "tor-path": true, "no-tor-autostart": true,
+	"tor-last-used": true, // written by gonion itself; only a hint
+	"tor-found":     true, // written by gonion --find-tor; also only a hint
 }
 
 func newFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
@@ -217,6 +233,8 @@ func newFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	boolean(&o.allowInsecureHTTP, "allow-insecure-http")
 	boolean(&o.onionOnly, "onion-only")
 	boolean(&o.skipTorCheck, "skip-tor-check")
+	str(&o.torPath, "tor-path", "")
+	boolean(&o.noTorAutostart, "no-tor-autostart")
 	return fs
 }
 
@@ -258,6 +276,10 @@ func (o *options) validate() error {
 		return errors.New("--quiet and --verbose cannot be combined")
 	case o.onionOnly && o.verifyIsolation:
 		return errors.New("--verify-isolation contacts check.torproject.org, which --onion-only forbids")
+	case o.torPath != "" && o.noTorAutostart:
+		return errors.New("--tor-path and --no-tor-autostart cannot be combined")
+	case o.torPath != "" && (o.socksExplicit || o.skipTorCheck):
+		return errors.New("--tor-path starts a private Tor, so it cannot be combined with --socks or --skip-tor-check")
 	case o.sha != "" && o.inputList != "":
 		return errors.New("--sha256 checks one file, so it cannot be used with --input-list")
 	case o.userAgent != "" && !torclient.ValidHeaderValue(o.userAgent):
@@ -276,9 +298,13 @@ func applyConfig(fs *flag.FlagSet, o *options) error {
 	path, optional := o.configPath, false
 	if path == "" {
 		path, optional = config.DefaultPath(), true
-		if path == "" {
-			return nil
-		}
+	}
+	o.configFile = path
+	defer func() {
+		fs.Visit(func(f *flag.Flag) { o.socksExplicit = o.socksExplicit || f.Name == "socks" })
+	}()
+	if path == "" {
+		return nil
 	}
 	values, err := config.Load(path, optional, configKeys)
 	if err != nil {
@@ -293,6 +319,14 @@ func applyConfig(fs *flag.FlagSet, o *options) error {
 		set[name] = true
 	})
 	for k, v := range values {
+		switch k {
+		case "tor-last-used":
+			o.torLastUsed = v
+			continue
+		case "tor-found":
+			o.torFound = v
+			continue
+		}
 		if set[k] {
 			continue // command-line flags always win
 		}
@@ -458,23 +492,30 @@ func runDownload(args []string, stdout, stderr io.Writer) int {
 		progressOut = stderr
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	socks, torInst, err := resolveTor(ctx, &o, infof, progressOut, stderr)
+	if err != nil {
+		if ctx.Err() != nil {
+			fmt.Fprintln(stderr, "\n[!] interrupted")
+			return exitInterrupt
+		}
+		fmt.Fprintf(stderr, "[-] %v\n", err)
+		return exitFail
+	}
+	if torInst != nil {
+		defer torInst.Close()
+	}
+
 	clientCfg := &torclient.Config{
-		SocksAddr:       o.socks,
+		SocksAddr:       socks,
 		Timeout:         time.Duration(o.timeout) * time.Second,
 		FollowRedirects: o.follow,
 		UserAgent:       o.userAgent,
 		Extra:           extra,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	if !o.skipTorCheck {
-		if err := torclient.CheckIsTor(ctx, o.socks); err != nil {
-			fmt.Fprintf(stderr, "[-] %v\n", err)
-			return exitFail
-		}
-	}
 	if o.verifyIsolation {
 		if infof != nil {
 			infof("checking that the SOCKS port is Tor and circuits are isolated...")

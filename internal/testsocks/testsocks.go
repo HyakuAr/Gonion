@@ -4,10 +4,12 @@
 package testsocks
 
 import (
+	"bytes"
 	"io"
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type Server struct {
@@ -89,6 +91,19 @@ func (s *Server) handle(c net.Conn) {
 		return
 	}
 	if hdr[0] == 'G' { // an HTTP request, as sent by torclient.CheckIsTor
+		// Read the whole request first, as Tor does. Closing with unread
+		// data makes Windows reset the connection, which can discard the
+		// reply before the client reads it.
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		var req []byte
+		buf := make([]byte, 256)
+		for !bytes.Contains(req, []byte("\r\n\r\n")) && len(req) < 4096 {
+			n, err := c.Read(buf)
+			req = append(req, buf[:n]...)
+			if err != nil {
+				break
+			}
+		}
 		if !s.NotTor.Load() {
 			_, _ = io.WriteString(c, "HTTP/1.0 501 Tor is not an HTTP Proxy\r\n\r\n")
 		}
