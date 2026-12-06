@@ -200,7 +200,7 @@ cmd, which splits the value at every space.
 |---|---|---|
 | `-o, --output` | output file | name from URL |
 | `--output-dir` | directory for downloads | current dir |
-| `--input-list` | one URL per line, `#` comments | |
+| `--input-list` | one URL per line, `#` comments, optional `name=` / `sha256=` (see below) | |
 | `-n, --circuits` | parallel circuits (1–128) | 8 |
 | `--stealth` | few circuits, large units, random pauses (see above) | off |
 | `--chunk-size-mb` | average unit size (each varies ±50%) | auto (~4 units per circuit, 1–256 MiB) |
@@ -209,6 +209,7 @@ cmd, which splits the value at every space.
 | `--stall-timeout` | abort a transfer idle this long, seconds | 60 |
 | `--max-size-gb` | refuse anything larger | 100 |
 | `--sha256` | expected hash of the whole file | |
+| `--sha256-file` | checksum file (`SHA256SUMS` style) for a list, matched by file name | |
 | `-H, --header` | extra header `"Name: value"` (repeatable) | |
 | `--cookie` | cookie `"a=b"` (repeatable) | |
 | `--user-agent` | override User-Agent | Tor Browser's |
@@ -218,7 +219,7 @@ cmd, which splits the value at every space.
 | `--allow-remote-socks` | permit a non-loopback SOCKS address | off |
 | `--follow-redirects` | follow **same-host** redirects only | off |
 | `--onion-only` | refuse every non-`.onion` address | off |
-| `--allow-insecure-http` | allow plain `http://` to normal websites | off (allowed anyway with `--sha256`) |
+| `--allow-insecure-http` | allow plain `http://` to normal websites | off (allowed anyway when a SHA-256 is given) |
 | `--skip-tor-check` | don't check the SOCKS port is Tor (e.g. Arti) | off |
 | `--verify-isolation` | confirm Tor + isolation via check.torproject.org | off |
 | `--bridge` | bridge line (repeatable) | |
@@ -231,6 +232,30 @@ cmd, which splits the value at every space.
 | `-q` / `-v` | quiet / verbose | |
 
 Ctrl+C is safe: re-run the same command to resume.
+
+### Download lists
+
+`--input-list FILE` downloads every URL in the file, one per line. Blank
+lines and lines starting with `#` are skipped. After the URL a line may
+carry two optional fields:
+
+```text
+# URL  [name=FILE]  [sha256=HEX]
+http://<address>.onion/a.zip  name="Tool v2.zip"  sha256=<64 hex>
+https://example.com/b.tar.gz  sha256=<64 hex>
+http://<address>.onion/c.iso
+```
+
+- `name=` saves the file under that name in `--output-dir` (put names with
+  spaces in double quotes; no folders allowed).
+- `sha256=` checks that file; a mismatch fails it.
+- Two lines that would write the same file are refused before anything
+  starts.
+
+For a project that publishes a `SHA256SUMS` file, pass it with
+`--sha256-file SHA256SUMS`. Each download is matched to a line of that file
+by its file name (GNU `HASH  NAME` and BSD `SHA256 (NAME) = HASH` forms are
+read). A `sha256=` on a list line wins over the checksum file.
 
 ### Config file
 
@@ -273,7 +298,8 @@ file. On Unix a config file that other users can write is refused.
 - Onion addresses are checked against the v3 format and its built-in
   SHA3 checksum, so typos and dead v2 addresses fail before any request.
 - Plain `http://` to a normal website is refused, because the exit relay can
-  read and alter it, unless `--sha256` proves the result or
+  read and alter it, unless a SHA-256 (`--sha256`, `sha256=` on a list line
+  or `--sha256-file`) proves the result or
   `--allow-insecure-http` is given. `--onion-only` refuses normal websites
   altogether, so no exit relay is ever involved.
 - `Proxy` is nil, so `HTTP_PROXY` and similar environment variables can never

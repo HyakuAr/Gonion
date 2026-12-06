@@ -2,7 +2,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -20,7 +19,6 @@ import (
 
 	"gonion/internal/config"
 	"gonion/internal/fetch"
-	"gonion/internal/fsutil"
 	"gonion/internal/onion"
 	"gonion/internal/torclient"
 	"gonion/internal/torlaunch"
@@ -63,7 +61,8 @@ BEFORE YOU START
 SAVING
   -o, --output PATH          save as PATH (default: name taken from the URL)
       --output-dir DIR       folder to save into (default: current folder)
-      --input-list FILE      download every URL in FILE, one per line
+      --input-list FILE      download every URL in FILE, one per line (see
+                             DOWNLOAD LISTS below)
       --force                replace a file that already exists
 
 SPEED
@@ -78,11 +77,13 @@ SPEED
 
 SAFETY
       --sha256 HEX           check the finished file against this hash
+      --sha256-file FILE     check each file against the hash listed for its
+                             name in FILE (SHA256SUMS, as sha256sum writes)
       --max-size-gb N        refuse files bigger than N GiB (default 100)
       --onion-only           refuse every address that is not .onion
       --allow-insecure-http  allow plain http:// to normal websites. The Tor
                              exit relay can read and alter such downloads,
-                             so this is refused unless --sha256 is given
+                             so this is refused unless a SHA-256 is given
       --follow-redirects     follow redirects within the same site
                              (default: refuse all redirects)
 
@@ -115,6 +116,17 @@ OTHER
       --config FILE          settings file (default: ~/.gonion.conf, if present)
   -q, --quiet                print only results and errors
   -v, --verbose              show every retry
+
+DOWNLOAD LISTS
+  One URL per line; blank lines and lines starting with # are skipped.
+  After the URL, two optional fields, in any order:
+    name=FILE                save under this name (in --output-dir)
+    sha256=HEX               check the finished file against this hash
+  http://<address>.onion/a.zip  name="Tool v2.zip"  sha256=<64 hex>
+  Every line is checked before the first download starts. Two lines that
+  would save to the same file are refused. With --sha256-file, a file
+  without sha256= on its line is checked against the hash listed there for
+  its name; a sha256= on the line wins.
 
 RESUMING
   Interrupted or failed? Run the same command again. Unfinished downloads
@@ -208,6 +220,7 @@ type options struct {
 
 	bridges                             stringList
 	bridgesFile, builtinBridges, ptPath string
+	sha256File                          string // checksum file, matched to downloads by name
 }
 
 // bridgeOptions gathers --bridge and --bridges-file lines.
@@ -280,6 +293,7 @@ func newFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	str(&o.socks, "socks", "127.0.0.1:9050")
 	str(&o.userAgent, "user-agent", "")
 	str(&o.sha, "sha256", "")
+	str(&o.sha256File, "sha256-file", "")
 	str(&o.configPath, "config", "")
 	num(&o.circuits, "circuits", 8, "n")
 	num(&o.retries, "retries", 5, "r")
@@ -361,15 +375,18 @@ func (o *options) validate() error {
 	case o.builtinBridges != "" && strings.Trim(strings.ToLower(o.builtinBridges), "abcdefghijklmnopqrstuvwxyz0123456789_-") != "":
 		return errors.New("--builtin-bridges takes a name such as obfs4, snowflake or meek")
 	case o.sha != "" && o.inputList != "":
-		return errors.New("--sha256 checks one file, so it cannot be used with --input-list")
+		return errors.New("--sha256 checks one file, so it cannot be used with --input-list; put sha256=HEX on each line or use --sha256-file")
+	case o.sha != "" && o.sha256File != "":
+		return errors.New("--sha256 and --sha256-file cannot be combined")
 	case o.userAgent != "" && !torclient.ValidHeaderValue(o.userAgent):
 		return errors.New("--user-agent contains control characters")
 	}
 	if o.sha != "" {
-		o.sha = strings.ToLower(strings.TrimSpace(o.sha))
-		if len(o.sha) != 64 || strings.Trim(o.sha, "0123456789abcdef") != "" {
-			return errors.New("--sha256 must be 64 hex characters")
+		sha, err := normalizeSHA256(o.sha)
+		if err != nil {
+			return fmt.Errorf("--sha256: %w", err)
 		}
+		o.sha = sha
 	}
 	return torclient.ValidateSocksAddr(o.socks, o.allowRemote)
 }
@@ -458,7 +475,7 @@ func parseURL(raw string) (*url.URL, error) {
 // v3 addresses, --onion-only forbids everything else, and plain HTTP to a
 // normal website (readable and alterable by the exit relay) needs either
 // a hash to verify or an explicit opt-in.
-func checkURLPolicy(u *url.URL, o *options) error {
+func checkURLPolicy(u *url.URL, o *options, hashed bool) error {
 	host := u.Hostname()
 	if onion.IsOnion(host) {
 		if err := onion.Validate(host); err != nil {
@@ -469,42 +486,18 @@ func checkURLPolicy(u *url.URL, o *options) error {
 	if o.onionOnly {
 		return fmt.Errorf("%s is not a .onion address (--onion-only)", u.Redacted())
 	}
-	if u.Scheme == "http" && o.sha == "" && !o.allowInsecureHTTP {
+	if u.Scheme == "http" && !hashed && !o.allowInsecureHTTP {
 		return fmt.Errorf("%s uses plain http:// to a normal website, which the Tor exit relay can read and alter; "+
-			"use https://, give --sha256, or pass --allow-insecure-http", u.Redacted())
+			"use https://, give a SHA-256 to check, or pass --allow-insecure-http", u.Redacted())
 	}
 	return nil
 }
 
-func readURLList(path string) ([]string, error) {
-	if _, err := fsutil.RegularOrMissing(path); err != nil {
-		return nil, err
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "..."
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	var urls []string
-	sc := bufio.NewScanner(io.LimitReader(f, 16<<20))
-	sc.Buffer(make([]byte, 0, 4096), maxURLLen+2)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if len(urls) == maxBatchURLs {
-			return nil, fmt.Errorf("input list has more than %d URLs", maxBatchURLs)
-		}
-		urls = append(urls, line)
-	}
-	if err := sc.Err(); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	if len(urls) == 0 {
-		return nil, fmt.Errorf("%s contains no URLs", path)
-	}
-	return urls, nil
+	return s
 }
 
 func isTerminal(f *os.File) bool {
@@ -534,32 +527,43 @@ func runDownload(args []string, stdout, stderr io.Writer) int {
 		return usageErr("%v", err)
 	}
 
-	var rawURLs []string
+	infof := func(format string, a ...any) { fmt.Fprintf(stderr, "[*] "+format+"\n", a...) }
+	if o.quiet {
+		infof = nil
+	}
+	note := func(format string, a ...any) {
+		if infof != nil {
+			infof(format, a...)
+		}
+	}
+
+	var entries []listEntry
 	switch {
 	case o.inputList != "" && len(positional) > 0:
 		return usageErr("give either a URL or --input-list, not both")
 	case o.inputList != "":
 		if o.output != "" {
-			return usageErr("--output cannot be used with --input-list; use --output-dir")
+			return usageErr("--output cannot be used with --input-list; use --output-dir, or name= on a line")
 		}
-		if rawURLs, err = readURLList(o.inputList); err != nil {
+		if entries, err = readURLList(o.inputList); err != nil {
 			return usageErr("%v", err)
 		}
 	case len(positional) == 1:
-		rawURLs = positional
+		entries = []listEntry{{url: positional[0]}}
 	case len(positional) == 0:
 		return usageErr("missing URL (see: gonion help)")
 	default:
 		return usageErr("too many arguments: %q", positional[1:])
 	}
-	urls := make([]*url.URL, len(rawURLs))
-	for i, raw := range rawURLs {
-		if urls[i], err = parseURL(raw); err != nil {
-			return usageErr("%v", err)
+	var sumsFile *sums
+	if o.sha256File != "" {
+		if sumsFile, err = readSumsFile(o.sha256File); err != nil {
+			return usageErr("--sha256-file: %v", err)
 		}
-		if err := checkURLPolicy(urls[i], &o); err != nil {
-			return usageErr("%v", err)
-		}
+	}
+	jobs, err := buildJobs(&o, entries, sumsFile, note)
+	if err != nil {
+		return usageErr("%v", err)
 	}
 
 	extra := http.Header{}
@@ -574,10 +578,6 @@ func runDownload(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	infof := func(format string, a ...any) { fmt.Fprintf(stderr, "[*] "+format+"\n", a...) }
-	if o.quiet {
-		infof = nil
-	}
 	var logf func(string, ...any)
 	if o.verbose {
 		logf = func(format string, a ...any) { fmt.Fprintf(stderr, "[v] "+format+"\n", a...) }
@@ -632,16 +632,13 @@ func runDownload(args []string, stdout, stderr io.Writer) int {
 	}
 
 	failures := 0
-	for i, u := range urls {
-		out := o.output
-		if out == "" {
-			out = filepath.Join(o.outputDir, fsutil.NameFromURL(u))
-		}
+	for i, jb := range jobs {
+		u, out := jb.u, jb.out
 		if infof != nil {
-			if len(urls) > 1 {
-				infof("(%d/%d) %s", i+1, len(urls), u.Redacted())
+			if len(jobs) > 1 {
+				infof("(%d/%d) %s", i+1, len(jobs), u.Redacted())
 			}
-			if u.Scheme == "http" && !onion.IsOnion(u.Hostname()) && o.sha == "" {
+			if u.Scheme == "http" && !onion.IsOnion(u.Hostname()) && jb.sha256 == "" {
 				infof("warning: plain http:// download allowed by --allow-insecure-http; the Tor exit relay can read and alter it")
 			}
 		}
@@ -675,7 +672,7 @@ func runDownload(args []string, stdout, stderr io.Writer) int {
 			NoResume:  o.noResume,
 			ChunkSize: int64(o.chunkMB) << 20,
 			MaxSize:   o.maxGB << 30,
-			SHA256:    o.sha,
+			SHA256:    jb.sha256,
 			Progress:  progressOut,
 			Infof:     infof,
 		}
@@ -695,8 +692,8 @@ func runDownload(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintf(stdout, "[+] saved %s\n", out)
 	}
-	if len(urls) > 1 {
-		fmt.Fprintf(stdout, "[=] %d succeeded, %d failed\n", len(urls)-failures, failures)
+	if len(jobs) > 1 {
+		fmt.Fprintf(stdout, "[=] %d succeeded, %d failed\n", len(jobs)-failures, failures)
 	}
 	if failures > 0 {
 		return exitFail
