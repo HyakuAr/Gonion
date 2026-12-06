@@ -84,7 +84,7 @@ obfs4, snowflake, meek and webtunnel).
 ```
 gonion download --builtin-bridges snowflake https://example.com/file.iso
 gonion download --builtin-bridges obfs4 http://<address>.onion/file.zip
-gonion download --bridge 'obfs4 192.0.2.1:443 <FINGERPRINT> cert=... iat-mode=0' <URL>
+gonion download --bridge "obfs4 192.0.2.1:443 <FINGERPRINT> cert=... iat-mode=0" <URL>
 gonion download --bridges-file my-bridges.txt <URL>
 ```
 
@@ -118,7 +118,8 @@ Gonion picks Tor in this order:
 1. `--socks ADDR` if you gave it (checked to really be Tor).
 2. A Tor that is already running on 127.0.0.1:9050 (Tor service), then
    127.0.0.1:9150 (Tor Browser). Each port must answer like Tor does, so an
-   unrelated program on that port is never used.
+   unrelated program on that port is never used. This step is skipped when
+   bridges are given, because a running Tor would not use them.
 3. Otherwise Gonion starts its own Tor, and stops it when it exits:
    - It collects every `tor` / `tor.exe` it can find: the Tor it used last
      time, every `tor` on `PATH`, the usual install folders (Tor Browser, Tor
@@ -191,6 +192,10 @@ gonion download [flags] <URL>
 gonion download [flags] --input-list urls.txt --output-dir downloads
 ```
 
+Put values that contain spaces (headers, bridge lines) in double quotes. They
+work in cmd, PowerShell and Unix shells alike; single quotes do not work in
+cmd, which splits the value at every space.
+
 | Flag | Meaning | Default |
 |---|---|---|
 | `-o, --output` | output file | name from URL |
@@ -204,8 +209,8 @@ gonion download [flags] --input-list urls.txt --output-dir downloads
 | `--stall-timeout` | abort a transfer idle this long, seconds | 60 |
 | `--max-size-gb` | refuse anything larger | 100 |
 | `--sha256` | expected hash of the whole file | |
-| `-H, --header` | extra header `'Name: value'` (repeatable) | |
-| `--cookie` | cookie `'a=b'` (repeatable) | |
+| `-H, --header` | extra header `"Name: value"` (repeatable) | |
+| `--cookie` | cookie `"a=b"` (repeatable) | |
 | `--user-agent` | override User-Agent | Tor Browser's |
 | `--socks` | Tor SOCKS address (loopback IP or `localhost`) | 9050, then 9150, then start Tor |
 | `--tor-path` | use this Tor binary when starting Tor | newest one found |

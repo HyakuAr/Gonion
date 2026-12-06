@@ -264,7 +264,7 @@ func ValidHeaderValue(v string) bool {
 func AddHeader(h http.Header, raw string) error {
 	name, value, ok := strings.Cut(raw, ":")
 	if !ok {
-		return fmt.Errorf("header %q must look like 'Name: value'", raw)
+		return fmt.Errorf("header %q must look like \"Name: value\"", raw)
 	}
 	name = strings.TrimSpace(name)
 	value = strings.TrimSpace(value)

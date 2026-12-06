@@ -55,6 +55,10 @@ BEFORE YOU START
   already running (port 9050, then Tor Browser's 9150). If none is running,
   it searches this computer's disks for Tor, starts its own copy of the
   newest version found and stops it on exit (-v lists every Tor found).
+  With bridges, gonion always starts its own Tor: a Tor that is already
+  running would not use them.
+
+  Put values that contain spaces in double quotes, as in the examples.
 
 SAVING
   -o, --output PATH          save as PATH (default: name taken from the URL)
@@ -92,8 +96,8 @@ TOR CONNECTION
                              check.torproject.org (one request through Tor)
 
 CENSORED NETWORKS (bridges; used by the Tor that gonion starts)
-      --bridge 'LINE'        a bridge line from bridges.torproject.org, e.g.
-                             'obfs4 IP:PORT FINGERPRINT cert=... iat-mode=0'
+      --bridge "LINE"        a bridge line from bridges.torproject.org, e.g.
+                             "obfs4 IP:PORT FINGERPRINT cert=... iat-mode=0"
                              (repeatable)
       --bridges-file FILE    bridge lines, one per line
       --builtin-bridges NAME the bridges built into Tor Browser: obfs4,
@@ -102,8 +106,8 @@ CENSORED NETWORKS (bridges; used by the Tor that gonion starts)
                              next to tor as Tor Browser ships it)
 
 REQUEST
-  -H, --header 'Name: value' extra header, e.g. for logins (repeatable)
-      --cookie 'name=value'  cookie (repeatable)
+  -H, --header "Name: value" extra header, e.g. for logins (repeatable)
+      --cookie "name=value"  cookie (repeatable)
       --user-agent UA        User-Agent (default: the same as Tor Browser)
 
 OTHER
@@ -444,7 +448,7 @@ func parseURL(raw string) (*url.URL, error) {
 		return nil, errors.New("URL has no host")
 	}
 	if u.User != nil {
-		return nil, errors.New("credentials inside the URL are not allowed; use -H 'Authorization: ...'")
+		return nil, errors.New("credentials inside the URL are not allowed; use -H \"Authorization: ...\"")
 	}
 	u.Fragment, u.RawFragment = "", ""
 	return u, nil
